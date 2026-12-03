@@ -80,11 +80,22 @@ another's.
 ```
 
 Both declarations name the same `repo`, `release`, `archs` and `key` (and the same `[site] title`: the
-front page is rewritten by each run). A run keeps the packages the live index lists, and its
+front page is rewritten by each run). A run keeps the packages (every version) the live index lists, and its
 declared `name` must be its APKBUILD's `pkgname`. A run stops before the deploy if a package is live
 that its site does not hold at that version, or an architecture is live that its site has no index
 for (two runs overlapped, or the archs differ). `tests/alpine/run.sh` proves all of it on two fixture
 packages, with a local pages server.
+
+#### Every released version stays
+
+A run adds its package to the repository and keeps every version the live index lists - of the other
+packages and of its own - except the one it builds again (the same version released twice is one file) and
+what `retire` names. So an image pinned to an older release can still be built: `apk add NAME=VERSION`
+installs it from the same signed index, and the deploy is refused if any version that is live would be lost.
+The front page names the release made last of each package (the package's record says which; with no record the page takes the highest by sort -V, which ranks a pre-release `_rc` above its release: a known limit). There is no count limit: a version leaves only by
+`retire`, which the project declares (it owns what it still ships); a project that wants a limit asks for one
+(`[alpine] keep`, not built yet). `tests/alpine/run.sh` proves it: three releases of one package, each version
+installing by version in a clean Alpine. Released as v1.3.0.
 
 #### What the page says of each package
 

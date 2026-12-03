@@ -14,3 +14,4 @@
 {"id":"g-20261119-052319","at":"2026-11-19T05:23:19Z","by":"orchestration-renewed","kind":"feat","summary":"alpine.yml: a package can be retired by the declaration, and only then leaves the pages","advances":"backlog:cv-apk"}
 {"id":"g-20261119-053411","at":"2026-11-19T05:34:11Z","by":"orchestration-renewed","kind":"feat","summary":"alpine.yml: retire also as a call input, for a retirement newer than the release tag","advances":"backlog:cv-apk"}
 {"id":"g-20261203-164601","at":"2026-12-03T16:46:01Z","by":"mll","kind":"feat","summary":"alpine.yml keeps every released version of a package in the signed index","advances":"backlog:cv-keep-versions"}
+{"id":"g-20261203-165547","at":"2026-12-03T16:55:47Z","by":"mll","kind":"docs","summary":"cv-keep-versions done: v1.3.0 read back from lab-tools' live repository","advances":"backlog:cv-keep-versions"}

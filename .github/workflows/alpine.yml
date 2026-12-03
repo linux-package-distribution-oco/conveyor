@@ -59,7 +59,10 @@ jobs:
           set -euo pipefail
           j="$(yq -p toml -o json '.' "$DECLARATION")"
           get() { printf '%s' "$j" | jq -r "$1"; }
-          name="$(get '.package.name')"; prefix="$(get '.package["tag-prefix"] // "v"')"
+          name="$(get '.package.name // empty')"; prefix="$(get '.package["tag-prefix"] // "v"')"
+          # the name also names this call's artifacts (alpine-NAME@ARCH, github-pages-NAME-ATTEMPT): only a
+          # package name, so no other call's artifacts in the same run match this one's
+          case "$name" in ""|*[!A-Za-z0-9._+-]*|[!A-Za-z0-9]*) echo "package.name '$name' is not a package name" >&2; exit 1 ;; esac
           [ -n "$(get '.alpine.apkbuild // empty')" ] || { echo "the declaration has no [alpine] apkbuild" >&2; exit 1; }
           # the packages this project no longer ships, which the live repository may still hold: dropped, not
           # kept (jq stops the run on anything but a list of package names; a run cannot retire its own package)
@@ -198,7 +201,8 @@ jobs:
           [ -n "$(find out -name "*.apk")" ] || { echo "no package was built" >&2; exit 1; }
       - uses: actions/upload-artifact@v7
         with:
-          name: alpine-${{ matrix.arch }}
+          # named per call: two calls in one run (two packages of one project) each find their own
+          name: alpine-${{ needs.plan.outputs.name }}@${{ matrix.arch }}
           path: out
   publish:
     name: check and publish
@@ -218,7 +222,8 @@ jobs:
           ref: ${{ inputs.tag }}
       - uses: actions/download-artifact@v8
         with:
-          pattern: alpine-*
+          # this call's archs only: a package name holds no @, so another package's bundle never matches
+          pattern: alpine-${{ needs.plan.outputs.name }}@*
           path: built
           merge-multiple: true
       - name: The front page, the key, and the repository
@@ -376,13 +381,18 @@ jobs:
             [ -z "$lost" ] || { echo "FAIL: live in $rel and not in this site: $lost" >&2; exit 1; }
           done
           echo "  ok  every package that is live is in the site, at its live version"
+      # The Pages bundle is named per call and per attempt: deploy-pages refuses a name that more than one
+      # artifact of the run holds - a second package's call, or this job run again.
       - uses: actions/upload-pages-artifact@v5
         with:
+          name: github-pages-${{ needs.plan.outputs.name }}-${{ github.run_attempt }}
           path: site
       - name: Deploy
         id: deploy
         continue-on-error: true
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ needs.plan.outputs.name }}-${{ github.run_attempt }}
       - name: Wait a minute before the second try
         if: steps.deploy.outcome == 'failure'
         run: sleep 60
@@ -390,6 +400,8 @@ jobs:
         id: deploy2
         if: steps.deploy.outcome == 'failure'
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ needs.plan.outputs.name }}-${{ github.run_attempt }}
   verify:
     name: apk repository, real install (${{ matrix.arch }})
     needs: [plan, publish]

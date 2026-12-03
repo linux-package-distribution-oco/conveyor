@@ -291,4 +291,20 @@ for bad in "fixt-one" "fixt/two" "-x" "a;b"; do
 done
 ok "the call's retire: merged with the declaration's, names only, none the run's own"
 
+# the package name also names the call's artifacts (alpine-NAME@ARCH, downloaded as alpine-NAME@*): the plan
+# step takes only a package name - no @, so two calls in one run never take each other's - and none at all
+# is refused, not read as "null"
+name_with() {  # NAME_LINE: the plan step's directory, with a declaration whose [package] holds that line
+  rm -rf "$tmp/plan"; mkdir -p "$tmp/plan/packaging"; touch "$tmp/plan/out" "$tmp/plan/packaging/k.pub"
+  printf '[package]\n%s\n\n[alpine]\napkbuild = "packaging/fixt-one/APKBUILD"\nkey = "packaging/k.pub"\n' "$1" > "$tmp/plan/packaging/conveyor.toml"
+}
+name_with 'name = "fixt-one.b_c+2"'
+( export DECLARATION=packaging/conveyor.toml TAG=v1 GITHUB_OUTPUT="$tmp/plan/out" RETIRE_NOW=""; run_step plan "The declaration, read" "$tmp/plan" ) >/dev/null
+grep -qx 'name=fixt-one.b_c+2' "$tmp/plan/out" || fail "the plan step does not take a package name: $(grep '^name=' "$tmp/plan/out")"
+for bad in 'name = "fixt@one"' 'name = "-x"' 'name = "fixt one"' 'name = "a/b"' ''; do
+  name_with "$bad"
+  ( export DECLARATION=packaging/conveyor.toml TAG=v1 GITHUB_OUTPUT="$tmp/plan/out" RETIRE_NOW=""; step_fails plan "The declaration, read" "$tmp/plan" ) >/dev/null 2>&1 || fail "the plan step takes the package name of: ${bad:-no name line}"
+done
+ok "the package name: a package name only, so it can name the call's artifacts"
+
 echo "all ok"

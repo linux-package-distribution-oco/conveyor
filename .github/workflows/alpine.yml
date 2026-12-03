@@ -292,8 +292,8 @@ jobs:
             code="$(curl -sS -o "$odir/$n.json" -w '%{http_code}' --retry 3 "$base/alpine/v$RELEASE/$REPO/origins/$n.json?run=${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}")"
             case "$code" in
               200) # a record of another version of the package (two runs overlapped) is no record of this one
-                   jq -e --arg n "$n" '.name == $n' "$odir/$n.json" >/dev/null && entries "$n" V | cut -f1 | grep -qxF "$(jq -r '.version' "$odir/$n.json")-r0" || {
-                     echo "the live record of $n is of no version the index lists: not recorded" >&2; rm -f "$odir/$n.json"; } ;;
+                   if jq -e --arg n "$n" '.name == $n' "$odir/$n.json" >/dev/null && entries "$n" V | cut -f1 | grep -qxF "$(jq -r '.version' "$odir/$n.json")-r0"; then :; else
+                     echo "the live record of $n is of no version the index lists: not recorded" >&2; rm -f "$odir/$n.json"; fi ;;
               404) rm -f "$odir/$n.json" ;; # published before the conveyor kept a record: the page says so
               *) echo "the live record of $n answered $code" >&2; exit 1 ;;
             esac

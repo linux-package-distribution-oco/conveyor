@@ -86,6 +86,10 @@ that its site does not hold at that version, or an architecture is live that its
 for (two runs overlapped, or the archs differ). `tests/alpine/run.sh` proves all of it on two fixture
 packages, with a local pages server.
 
+The calls may sit in one workflow run: each names its artifacts after its package - the built
+packages `alpine-NAME@ARCH`, the Pages bundle `github-pages-NAME-ATTEMPT` (deployed by that name) - so
+each call publishes its own (from v1.3.1; before it, only the first call of a run deployed).
+
 #### Every released version stays
 
 A run adds its package to the repository and keeps every version the live index lists - of the other

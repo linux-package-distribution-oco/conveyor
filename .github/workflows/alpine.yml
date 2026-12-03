@@ -123,12 +123,14 @@ jobs:
           RELEASE: ${{ needs.plan.outputs.release }}
           ARCH: ${{ matrix.arch }}
           RETIRE: ${{ needs.plan.outputs.retire }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -eu
           # One repository holds every package of the project's pages: the live index says which, and each
-          # package that does not come from this APKBUILD (its origin is not NAME) is fetched into the
-          # repository folder, so the signed index below covers them all. The pages are replaced whole at
-          # a deploy; this is how an earlier package survives it. No live repository yet is no earlier package.
+          # package, at every version it was released, is fetched into the repository folder - but the
+          # version this run builds again - so the signed index below covers them all. The pages are
+          # replaced whole at a deploy; this is how an earlier package, and an earlier version of this
+          # one, survives it. No live repository yet is no earlier package.
           base="${PAGES_BASE:-https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}}"
           url="$base/alpine/v$RELEASE/$REPO/$ARCH"
           # an index lists, per package: its name, its version and its origin
@@ -148,8 +150,10 @@ jobs:
             *) echo "the live index answered $code: an earlier package would be lost, so no build" >&2; exit 1 ;;
           esac
           live="$(apkindex live.tar.gz)"
-          printf '%s\n' "$live" | awk -v name="$NAME" -v retire="$RETIRE" 'BEGIN { n = split(retire, a, " "); for (i = 1; i <= n; i++) r[a[i]] = 1 }
-            $3 != name && !($3 in r) { print $1 "-" $2 ".apk" }' > kept.txt
+          # every released version is kept: all but the one this run builds again (same origin, same version)
+          # and the retired packages; a project that releases twice has both versions in the signed index
+          printf '%s\n' "$live" | awk -v name="$NAME" -v again="$VERSION-r0" -v retire="$RETIRE" 'BEGIN { n = split(retire, a, " "); for (i = 1; i <= n; i++) r[a[i]] = 1 }
+            !($3 == name && $2 == again) && !($3 in r) { print $1 "-" $2 ".apk" }' > kept.txt
           while read -r f; do
             case "$f" in ""|*/*|.*) echo "FAIL: the live index names a file that is not a plain file name: $f" >&2; exit 1 ;; esac
             curl -fsS --retry 3 -o "$dir/$f" "$url/$f"
@@ -266,20 +270,30 @@ jobs:
             u="$(printf '%s' "$1" | esc)"
             case "$1" in https://*|http://*) printf '<a href="%s">%s</a>' "$u" "$u" ;; *) printf '%s' "$u" ;; esac
           }
-          # field NAME LETTER: that field (V version, L licence, U url) of the package in the index
-          field() {
+          # entries NAME LETTER: that field (V version, L licence, U url) of every version of the package in
+          # the index, one line each: the version, a tab, the field. A package is in the index once for each
+          # version released (every one is kept), so the page says which it means.
+          tab="$(printf '\t')"
+          entries() {
             printf '%s\n' "$first" | awk -v n="$1" -v f="$2:" 'BEGIN { RS = ""; FS = "\n" }
-              { p = ""; r = ""
-                for (i = 1; i <= NF; i++) { if ($i ~ /^P:/) p = substr($i, 3); if (index($i, f) == 1) r = substr($i, 3) }
-                if (p == n) { print r; exit } }'
+              { p = ""; v = ""; r = ""
+                for (i = 1; i <= NF; i++) { if ($i ~ /^P:/) p = substr($i, 3); if ($i ~ /^V:/) v = substr($i, 3); if (index($i, f) == 1) r = substr($i, 3) }
+                if (p == n) print v "\t" r }'
+          }
+          # field NAME LETTER [VERSION]: the field of that version (a record's, with -r0), else of the highest
+          field() {
+            all="$(entries "$1" "$2")"
+            hit="$(printf '%s\n' "$all" | awk -F "$tab" -v w="${3:-}" '$1 == w')"
+            [ -n "$hit" ] || hit="$all"
+            printf '%s\n' "$hit" | sort -t "$tab" -k1,1V | tail -1 | cut -f2-
           }
           for n in $names; do
             [ "$n" != "$NAME" ] || continue
             code="$(curl -sS -o "$odir/$n.json" -w '%{http_code}' --retry 3 "$base/alpine/v$RELEASE/$REPO/origins/$n.json?run=${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}")"
             case "$code" in
               200) # a record of another version of the package (two runs overlapped) is no record of this one
-                   jq -e --arg n "$n" --arg v "$(field "$n" V | sed 's/-r[0-9]*$//')" '.name == $n and .version == $v' "$odir/$n.json" >/dev/null || {
-                     echo "the live record of $n is not of the version the index lists: not recorded" >&2; rm -f "$odir/$n.json"; } ;;
+                   if jq -e --arg n "$n" '.name == $n' "$odir/$n.json" >/dev/null && entries "$n" V | cut -f1 | grep -qxF "$(jq -r '.version' "$odir/$n.json")-r0"; then :; else
+                     echo "the live record of $n is of no version the index lists: not recorded" >&2; rm -f "$odir/$n.json"; fi ;;
               404) rm -f "$odir/$n.json" ;; # published before the conveyor kept a record: the page says so
               *) echo "the live record of $n answered $code" >&2; exit 1 ;;
             esac
@@ -287,6 +301,7 @@ jobs:
           pk="$(mktemp)"
           for n in $names; do
             f="$odir/$n.json"
+            rv=""; [ ! -f "$f" ] || rv="$(jq -r '.version' "$f")-r0"
             if [ -f "$f" ]; then
               origin="$(jq -r '.origin' "$f" | esc)"; [ -n "$origin" ] || origin="not stated in the APKBUILD (a line &quot;# Origin: ...&quot;)"
               srcl="$(jq -r '.sources[]' "$f" | while read -r u; do printf '<li>%s</li>\n' "$(link "$u")"; done)"
@@ -299,7 +314,7 @@ jobs:
               src="$origin"
             fi
             printf '<section id="%s">\n<h3>%s %s</h3>\n<dl>\n<dt>Licence</dt><dd>%s</dd>\n<dt>Project</dt><dd>%s</dd>\n<dt>Origin</dt><dd>%s</dd>\n<dt>Exact source</dt><dd>%s</dd>\n</dl>\n</section>\n' \
-              "$n" "$n" "$(field "$n" V | esc)" "$(field "$n" L | esc)" "$(link "$(field "$n" U)")" "$origin" "$src" >> "$pk"
+              "$n" "$n" "$(field "$n" V "$rv" | esc)" "$(field "$n" L "$rv" | esc)" "$(link "$(field "$n" U "$rv")")" "$origin" "$src" >> "$pk"
           done
           adds="$(for n in $names; do printf 'apk add %s\n' "$n"; done)"
           cat > site/index.html <<HTML
@@ -310,6 +325,7 @@ jobs:
           echo ${base}/alpine/v${RELEASE}/${REPO} &gt;&gt; /etc/apk/repositories
           apk update
           ${adds}</pre>
+          <p>Every version released stays in this repository: <code>apk add NAME=VERSION</code> installs an earlier one (the list below names, of each package, the release made last).</p>
           <h2>Packages: licence, origin and source</h2>
           <p>Each package of this repository, with the licence it is under, where it comes from and where the exact source it was built from is.</p>
           $(cat "$pk")
@@ -355,8 +371,8 @@ jobs:
             live="$(apkindex live.tar.gz)"
             here="$(apkindex "site/$rel")"
             printf '%s\n' "$here" | awk '{ print $1 "-" $2 }' > site.pkgs
-            lost="$(printf '%s\n' "$live" | awk -v name="$NAME" -v retire="$RETIRE" 'BEGIN { n = split(retire, a, " "); for (i = 1; i <= n; i++) r[a[i]] = 1 }
-              $3 != name && !($3 in r) { print $1 "-" $2 }' | grep -vxF -f site.pkgs || true)"
+            lost="$(printf '%s\n' "$live" | awk -v retire="$RETIRE" 'BEGIN { n = split(retire, a, " "); for (i = 1; i <= n; i++) r[a[i]] = 1 }
+              !($3 in r) { print $1 "-" $2 }' | grep -vxF -f site.pkgs || true)"
             [ -z "$lost" ] || { echo "FAIL: live in $rel and not in this site: $lost" >&2; exit 1; }
           done
           echo "  ok  every package that is live is in the site, at its live version"
@@ -417,6 +433,9 @@ jobs:
             apk info -e "$n" >/dev/null || { echo "FAIL: $n is not installed" >&2; exit 1; }
             have="$(apk list --installed "$n" | head -1)"
             if [ "$n" = "$NAME" ]; then
+              # the latest may be a later version than this release (an older one released again): this one installs by its version
+              apk add -q "$n=$VERSION-r0" || { echo "FAIL: $n=$VERSION-r0 does not install" >&2; exit 1; }
+              have="$(apk list --installed "$n" | head -1)"
               case "$have" in "$n-$VERSION-r"*" "*) ;; *) echo "FAIL: installed $have, not $VERSION" >&2; exit 1 ;; esac
             fi
             echo "  ok  installed $have"

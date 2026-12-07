@@ -1,0 +1,37 @@
+name: Package repository
+# Written by `conveyor init-repo --shared` (https://github.com/linux-package-distribution-oco/conveyor).
+
+# A shared signed pacman repository on GitHub Pages. Each project in the declaration
+# (packaging/conveyor.toml, [[take]]) builds and tests its own packages and attaches them, unsigned,
+# to its release (the conveyor's arch-release.yml); this repository takes them, checks each against
+# its release's sha256 list, signs them with its one key and serves them, so `pacman -Syu` updates
+# them with the rest of the system. Taking, checking, signing, publishing and the install check live
+# in the package conveyor (arch-repository.yml); this repository keeps its declaration, its public
+# key and its README's install lines.
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  push:
+    branches: [main]
+    paths: [packaging/conveyor.toml, README.md]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# one run at a time: each run rebuilds the repository from every package it takes
+concurrency:
+  group: package-repository
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: the package conveyor
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: linux-package-distribution-oco/conveyor/.github/workflows/arch-repository.yml@v1
+    secrets:
+      REPO_SIGNING_KEY: ${{ secrets.REPO_SIGNING_KEY }}

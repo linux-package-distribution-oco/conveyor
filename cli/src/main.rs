@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const ABOUT: &str = "Set up a package repository that calls the package conveyor: the GitHub repository, Pages built by Actions, Actions allowed to make pull requests, the workflow that calls publish.yml@v1, a packaging key (standalone, or certified by your own key), and the declaration naming it. Each step is checked first; without now nothing is changed.";
+const ABOUT: &str = "Set up a package repository that calls the package conveyor: the GitHub repository, Pages built by Actions, Actions allowed to make pull requests, the workflow that calls publish.yml@v1 (or, with --shared SECTION, a shared repository with no package of its own: arch-repository.yml@v1), a packaging key (standalone, or certified by your own key), and the declaration naming it. Each step is checked first; without now nothing is changed.";
 
 fn main() -> ExitCode {
     let resolved = resolve();
@@ -122,6 +122,29 @@ fn key(r: &Resolution) -> Result<init_repo::Key, String> {
     }
 }
 
+/// What the repository serves: one package (--package, the repository's NAME when none is given), or,
+/// shared, the packages it takes under the section --shared names - never both.
+fn serves(r: &Resolution, name: &str) -> Result<init_repo::Serves, String> {
+    match (
+        some(Contract::PACKAGE.get_from(r)),
+        some(Contract::SHARED.get_from(r)),
+    ) {
+        (Some(_), Some(_)) => Err(
+            "--package is for a repository of one package; a shared one (--shared) has none of its own"
+                .into(),
+        ),
+        (None, Some(section)) if init_repo::is_section(&section) => {
+            Ok(init_repo::Serves::Shared { section })
+        }
+        (None, Some(section)) => Err(format!(
+            "--shared {section} is not a section of ours: lower-case letters, digits, . _ -, and none of pacman's or Arch's own (options, core, extra, multilib, ...)"
+        )),
+        (package, None) => Ok(init_repo::Serves::Package(
+            package.unwrap_or_else(|| name.to_string()),
+        )),
+    }
+}
+
 /// What the person asked, decided once; None when it was --help or --version, already answered.
 fn request(r: &Resolution) -> Result<Option<init_repo::Ask>, String> {
     if Contract::VERSION.get_from(r).unwrap_or(false) {
@@ -149,12 +172,18 @@ fn request(r: &Resolution) -> Result<Option<init_repo::Ask>, String> {
             .map_err(|e| format!("cannot read the current folder: {e}"))?
             .join(&name),
     };
+    let serves = serves(r, &name)?;
     Ok(Some(init_repo::Ask {
         now: Contract::NOW.get_from(r).as_deref() == Some("now"),
-        package: some(Contract::PACKAGE.get_from(r)).unwrap_or_else(|| name.clone()),
-        description: some(Contract::DESCRIPTION.get_from(r)).unwrap_or_else(|| {
-            format!("{name}: an Arch Linux package from a signed pacman repository")
+        description: some(Contract::DESCRIPTION.get_from(r)).unwrap_or_else(|| match &serves {
+            init_repo::Serves::Package(_) => {
+                format!("{name}: an Arch Linux package from a signed pacman repository")
+            }
+            init_repo::Serves::Shared { section } => format!(
+                "[{section}]: a signed pacman repository of packages built and tested by their projects"
+            ),
         }),
+        serves,
         private: Contract::PRIVATE.get_from(r).unwrap_or(false),
         offline_copy: some(Contract::OFFLINE_COPY.get_from(r)).map(PathBuf::from),
         key,

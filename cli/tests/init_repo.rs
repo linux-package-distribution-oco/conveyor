@@ -797,3 +797,116 @@ fn every_option_of_a_certified_key_is_refused_with_a_standalone_one() {
         assert!(err.contains("is for --key certified"), "{err}");
     }
 }
+
+#[test]
+fn a_shared_repository_is_set_up_end_to_end_with_its_section_and_no_package() {
+    let w = World::new("shared").standalone();
+    ready(&w);
+    let (code, plan) = {
+        let out = w.command(&["--shared", "fixtrepo"]).output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    assert_eq!(code, 0, "{plan}");
+    assert!(plan.contains("for the shared section [fixtrepo]"), "{plan}");
+    assert!(
+        plan.contains("through the conveyor's arch-repository.yml@v1"),
+        "{plan}"
+    );
+    let out = w
+        .command(&["--shared", "fixtrepo", "now"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("a [[take]] per package") && text.contains("snippet:repo-pacman"),
+        "the closing says what a shared repository still needs:\n{text}"
+    );
+    let committed = keys_in(&fs::read(w.key_file()).unwrap(), &w.root.join("s1"));
+    assert_eq!(committed.len(), 1);
+    // the declaration: the section, the key and its fingerprint under [repository]; no package of its own
+    let declaration = fs::read_to_string(w.checkout().join("packaging/conveyor.toml")).unwrap();
+    let doc: toml_edit::DocumentMut = declaration.parse().unwrap();
+    assert_eq!(
+        doc["repository"]["name"].as_str(),
+        Some("fixtrepo"),
+        "{declaration}"
+    );
+    assert_eq!(
+        doc["repository"]["fingerprint"].as_str(),
+        Some(committed[0].as_str()),
+        "{declaration}"
+    );
+    assert_eq!(
+        doc["repository"]["key"].as_str(),
+        Some("packaging/repo/fixture-arch-repo.asc")
+    );
+    assert!(doc.get("package").is_none(), "{declaration}");
+    // the workflow calls arch-repository.yml with the key, one run at a time
+    let workflow = fs::read_to_string(w.checkout().join(".github/workflows/repos.yml")).unwrap();
+    assert!(
+        workflow.contains(
+            "uses: linux-package-distribution-oco/conveyor/.github/workflows/arch-repository.yml@v1"
+        ),
+        "{workflow}"
+    );
+    assert!(!workflow.contains("publish.yml"), "{workflow}");
+    // a second look finds every step done
+    let out = w.command(&["--shared", "fixtrepo"]).output().unwrap();
+    let again = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(0), "{again}");
+    assert_eq!(again.matches("  done ").count(), 7, "{again}");
+    // and the same checkout, asked as a repository of one package, is refused: its workflow is not that
+    let out = w.command(&[]).output().unwrap();
+    let other = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(1), "{other}");
+    assert!(
+        other.contains("does not call the conveyor's publish.yml"),
+        "{other}"
+    );
+}
+
+#[test]
+fn shared_with_a_package_or_a_section_that_is_not_one_is_refused() {
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_conveyor"))
+            .args(["init-repo", REPO])
+            .args(args)
+            .env_remove("CONVEYOR_KEY")
+            .env_remove("CONVEYOR_CERTIFIER")
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let (code, err) = run(&["--shared", "grenudi", "--package", "osctrl"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("a shared one (--shared) has none of its own"),
+        "{err}"
+    );
+    for bad in [
+        "Grenudi",
+        "-x",
+        "a b",
+        "a/b",
+        "[grenudi]",
+        "options",
+        "core",
+        "extra",
+        "multilib",
+        "core-testing",
+    ] {
+        let (code, err) = run(&["--shared", bad]);
+        assert_eq!(code, Some(2), "--shared {bad}: {err}");
+        assert!(err.contains("is not a section of ours"), "{err}");
+    }
+}

@@ -2,7 +2,7 @@
 //! arguments and the environment it reads. The parser and `--help` come from this.
 //!
 //! ```text
-//!   conveyor init-repo OWNER/NAME [now] [--checkout DIR] [--package NAME] [--description TEXT] [--private]
+//!   conveyor init-repo OWNER/NAME [now] [--checkout DIR] [--package NAME | --shared SECTION] [--description TEXT] [--private]
 //!                      [--offline-copy FILE] [--key standalone|certified] [--certifier FPR] [--certify-tool FILE] [--certifier-key FILE] [--uid TEXT] [--expires WHEN] [--json]
 //!   conveyor --help | --version
 //! ```
@@ -105,6 +105,15 @@ contract! {
         subcommands: &[Command::InitRepo],
         arg: Some(Arg { value_name: "NAME", ..Arg::long("package") }),
         summary: "The package's name in a new declaration (the repository's NAME when none is given).",
+        ..Input::EMPTY
+    };
+
+    SHARED: String, Command = Input {
+        key: "shared",
+        ty: Type::String,
+        subcommands: &[Command::InitRepo],
+        arg: Some(Arg { value_name: "SECTION", ..Arg::long("shared") }),
+        summary: "A shared Arch repository, with no package of its own: it takes the packages projects attach to their releases (arch-release.yml), signs and serves them under the pacman section SECTION (arch-repository.yml@v1). Not with --package.",
         ..Input::EMPTY
     };
 

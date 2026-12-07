@@ -1,0 +1,80 @@
+# The package conveyor, a project's side of a shared Arch repository: the release's own PKGBUILD built
+# into its packages in a clean Arch container, listed with their sha256 in arch-packages.sha256, and
+# both attached to the release - unsigned, with no key. A shared repository (arch-repository.yml, as
+# grenudi/arch-repository calls it) takes them from there, checks them against the list, signs and
+# serves them (decision 2026-12-07-one-arch-repository-grenudi). Called, not copied (README.md).
+#
+# The project keeps its PKGBUILD, attached to the release as publish.yml reads it, and its own tests
+# of the package (its CI); the caller grants contents: write, for the attaching job alone.
+name: arch-release
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The release tag whose PKGBUILD is built and to which the packages are attached
+        required: true
+        type: string
+permissions: {}
+jobs:
+  build:
+    name: build the Arch packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Build them from the release's own PKGBUILD, in a clean Arch container
+        env:
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          releases="${RELEASES_BASE:-https://github.com}"
+          mkdir -p out
+          cat > build.sh <<'SH'
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed base-devel sudo curl >/dev/null
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          sudo -Hu builder env URL="$URL" bash -euo pipefail -c '
+            mkdir ~/b && cd ~/b
+            curl -fsSL --retry 3 -o PKGBUILD "$URL"
+            makepkg -s --noconfirm'
+          # every package the PKGBUILD makes (a split PKGBUILD makes several), and nothing else
+          cp /home/builder/b/*.pkg.tar.zst /out/
+          chmod -R a+rX /out
+          SH
+          docker run --rm --network host -e URL="$releases/$REPO/releases/download/$TAG/PKGBUILD" \
+            -v "$PWD/build.sh:/build.sh:ro" -v "$PWD/out:/out" archlinux:latest bash /build.sh
+          ls -l out
+          [ -n "$(find out -name '*.pkg.tar.zst')" ] || { echo "the PKGBUILD made no package" >&2; exit 1; }
+      - name: The packages, listed with their sha256
+        run: |
+          set -euo pipefail
+          # the list a shared repository reads first: one line per package file, as sha256sum writes it
+          cd out && sha256sum -- *.pkg.tar.zst > arch-packages.sha256
+          cat arch-packages.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch-release-packages
+          path: out
+  attach:
+    name: attach them to the release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: arch-release-packages
+          path: out
+      - name: Attached to the release (a file already there is replaced)
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" out/*.pkg.tar.zst out/arch-packages.sha256 --clobber -R "$GITHUB_REPOSITORY"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name'

@@ -22,7 +22,7 @@ pub struct Ask {
     pub name: String,
     pub now: bool,
     pub checkout: PathBuf,
-    pub package: String,
+    pub serves: Serves,
     pub description: String,
     pub private: bool,
     pub offline_copy: Option<PathBuf>,
@@ -42,6 +42,33 @@ impl Ask {
     fn key_file(&self) -> PathBuf {
         self.checkout.join(files::key_path(&self.name))
     }
+}
+
+/// What the repository serves: the one package of its project (publish.yml), or, shared, the packages
+/// it takes from projects' releases under one pacman section (arch-repository.yml).
+pub enum Serves {
+    Package(String),
+    Shared { section: String },
+}
+
+impl Serves {
+    fn shared(&self) -> bool {
+        matches!(self, Serves::Shared { .. })
+    }
+}
+
+/// A pacman section name, as the database and pacman.conf take it - and none of pacman.conf's own
+/// section or Arch's repositories (arch-repository.yml refuses the same).
+pub fn is_section(s: &str) -> bool {
+    let arch_own = matches!(
+        s,
+        "options" | "core" | "extra" | "multilib" | "community" | "testing" | "staging"
+    ) || s.ends_with("-testing")
+        || s.ends_with("-staging");
+    !arch_own
+        && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || ".-_".contains(c))
 }
 
 /// The packaging key asked for (contract::KeyMode, decided): standalone, or certified by the key
@@ -239,9 +266,12 @@ fn act(gh: &Gh, ask: &Ask, step: Step, stdin: &mut impl BufRead) -> Result<bool,
             gh.pages_from_actions(&ask.repo(), exists).map(|()| true)
         }
         Step::ActionsPrs => gh.let_actions_make_prs(&ask.repo()).map(|()| true),
-        Step::Workflow => {
-            files::write_new(&ask.checkout, files::WORKFLOW, files::new_workflow()).map(|()| true)
-        }
+        Step::Workflow => files::write_new(
+            &ask.checkout,
+            files::WORKFLOW,
+            files::new_workflow(ask.serves.shared()),
+        )
+        .map(|()| true),
         Step::Key => make_key(gh, ask, stdin),
         Step::Declaration => write_declaration(ask).map(|()| true),
     }
@@ -377,16 +407,23 @@ fn check_actions_prs(gh: &Gh, ask: &Ask) -> Result<State, String> {
 // --- the files in the checkout
 
 fn check_workflow(ask: &Ask) -> Result<State, String> {
-    Ok(match files::find_caller(&ask.checkout)? {
-        Caller::Calls { file, at } => {
-            State::Done(format!("{file} calls the conveyor's publish.yml@{at} with {SECRET}"))
-        }
+    let shared = ask.serves.shared();
+    let called = files::called(shared);
+    Ok(match files::find_caller(&ask.checkout, shared)? {
+        Caller::Calls { file, at } => State::Done(format!(
+            "{file} calls the conveyor's {called}@{at} with {SECRET}"
+        )),
         Caller::None => State::ToDo(format!(
-            "write {}: after each release, publish it through the conveyor's publish.yml@v1",
-            files::WORKFLOW
+            "write {}: {}, through the conveyor's {called}@v1",
+            files::WORKFLOW,
+            if shared {
+                "every six hours, on a change and by hand, take the packages it declares, sign and serve them"
+            } else {
+                "after each release, publish it"
+            }
         )),
         Caller::Other => State::Refused(format!(
-            "{} is there and does not call the conveyor's publish.yml with {SECRET}: not overwritten",
+            "{} is there and does not call the conveyor's {called} with {SECRET}: not overwritten",
             files::WORKFLOW
         )),
     })
@@ -417,18 +454,22 @@ fn check_declaration(ask: &Ask) -> Result<State, String> {
     let new_key = fingerprint
         .clone()
         .unwrap_or_else(|| "the new key's".into());
-    Ok(match files::read_declaration(&ask.checkout)? {
+    let table = files::table(ask.serves.shared());
+    Ok(match files::read_declaration(&ask.checkout, table)? {
         Declared::Absent => State::ToDo(format!(
-            "write {} for package {}: key {key}, fingerprint {new_key}",
+            "write {} for {}: key {key}, fingerprint {new_key}",
             files::DECLARATION,
-            ask.package
+            match &ask.serves {
+                Serves::Package(package) => format!("package {package}"),
+                Serves::Shared { section } => format!("the shared section [{section}]"),
+            }
         )),
         Declared::Present { key: Some(k), .. } if k != key => State::Refused(format!(
             "{} names the key {k}; init-repo keeps it at {key}",
             files::DECLARATION
         )),
         Declared::Present { key: None, .. } => {
-            State::Refused(format!("{} names no package.key", files::DECLARATION))
+            State::Refused(format!("{} names no {table}.key", files::DECLARATION))
         }
         Declared::Present {
             fingerprint: Some(f),
@@ -453,13 +494,20 @@ fn check_declaration(ask: &Ask) -> Result<State, String> {
 
 fn write_declaration(ask: &Ask) -> Result<(), String> {
     let fingerprint = committed_key(ask)?.ok_or("the key is not committed yet")?;
-    match files::read_declaration(&ask.checkout)? {
-        Declared::Absent => files::write_new(
-            &ask.checkout,
-            files::DECLARATION,
-            &files::new_declaration(&ask.package, &ask.name, &fingerprint),
-        ),
-        Declared::Present { .. } => files::set_fingerprint(&ask.checkout, &fingerprint),
+    let table = files::table(ask.serves.shared());
+    match files::read_declaration(&ask.checkout, table)? {
+        Declared::Absent => {
+            let text = match &ask.serves {
+                Serves::Package(package) => {
+                    files::new_declaration(package, &ask.name, &fingerprint)
+                }
+                Serves::Shared { section } => {
+                    files::new_shared_declaration(section, &ask.name, &fingerprint)
+                }
+            };
+            files::write_new(&ask.checkout, files::DECLARATION, &text)
+        }
+        Declared::Present { .. } => files::set_fingerprint(&ask.checkout, table, &fingerprint),
     }
 }
 
@@ -750,9 +798,17 @@ fn set_secret(gh: &Gh, home: &Throwaway, fingerprint: &str, repo: &str) -> Resul
 /// What the person does next: commit the files, and where the fingerprint goes.
 fn closing(ask: &Ask) -> Result<String, String> {
     let fingerprint = committed_key(ask)?.unwrap_or_default();
+    let shared = match &ask.serves {
+        Serves::Shared { section } => format!(
+            "
+Before its first run takes anything, add to {}: a [[take]] per package (package, project, release), and to README.md the install lines for [{section}] under <!-- snippet:repo-pacman -->.",
+            files::DECLARATION
+        ),
+        Serves::Package(_) => String::new(),
+    };
     Ok(format!(
         "Every step is done (key {}). In {}, commit and land through a pull request: {}, {}, {}.
-The repository's key fingerprint, for its README's install lines: {fingerprint}",
+The repository's key fingerprint, for its README's install lines: {fingerprint}{shared}",
         ask.key.mode(),
         ask.checkout.display(),
         files::DECLARATION,

@@ -3,7 +3,7 @@
 //!
 //! ```text
 //!   conveyor init-repo OWNER/NAME [now] [--checkout DIR] [--package NAME] [--description TEXT] [--private]
-//!                      [--offline-copy FILE] [--certifier FPR] [--certifier-key FILE] [--uid TEXT] [--expires WHEN] [--json]
+//!                      [--offline-copy FILE] [--key standalone|certified] [--certifier FPR] [--certify-tool FILE] [--certifier-key FILE] [--uid TEXT] [--expires WHEN] [--json]
 //!   conveyor --help | --version
 //! ```
 
@@ -28,8 +28,38 @@ impl FromRaw for Command {
     }
 }
 
-/// The author's primary key: the one that certifies every packaging key unless another is named.
-pub const AUTHOR_PRIMARY: &str = "BE108B810C249539A73700B0B81624403236590D";
+/// What the packaging key's trust rests on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyMode {
+    /// A plain key: its trust root is the fingerprint the project publishes. Nothing waits on a person.
+    Standalone,
+    /// A key certified by the person's own key (--certifier): the command waits for the certification.
+    Certified,
+}
+
+impl KeyMode {
+    pub const TOKENS: &'static [&'static str] = &["standalone", "certified"];
+
+    /// The mode's one name, as it is written on the command line and shown.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyMode::Standalone => Self::TOKENS[0],
+            KeyMode::Certified => Self::TOKENS[1],
+        }
+    }
+}
+
+impl FromRaw for KeyMode {
+    fn from_raw(s: &str) -> Option<KeyMode> {
+        [KeyMode::Standalone, KeyMode::Certified]
+            .into_iter()
+            .find(|m| m.as_str() == s.trim())
+    }
+}
+
+/// Where the person's certify tool is looked for, under their home, when --certify-tool is not given.
+pub const CERTIFY_TOOL_IN_HOME: &str = "signing-tools/kernel-signing.sh";
 
 contract! {
     COMMAND: Command = Input {
@@ -106,14 +136,25 @@ contract! {
         ..Input::EMPTY
     };
 
+    KEY: KeyMode, Command = Input {
+        key: "key",
+        ty: Type::Enum,
+        allowed: KeyMode::TOKENS,
+        default: Some(KeyMode::Standalone),
+        subcommands: &[Command::InitRepo],
+        env: Some(Env::new("CONVEYOR_KEY")),
+        arg: Some(Arg { value_name: "MODE", ..Arg::long("key") }),
+        summary: "The packaging key: standalone (a plain key, its trust the published fingerprint; nothing waits) or certified (certified by your own key, --certifier; the command waits for it). standalone when none is given.",
+        ..Input::EMPTY
+    };
+
     CERTIFIER: String, Command = Input {
         key: "certifier",
         ty: Type::String,
-        default: Some(String::new()),
         subcommands: &[Command::InitRepo],
         env: Some(Env::new("CONVEYOR_CERTIFIER")),
         arg: Some(Arg { value_name: "FPR", ..Arg::long("certifier") }),
-        summary: "The fingerprint of the key that certifies the packaging key (the author's primary, BE10 8B81 0C24 9539 A737 00B0 B816 2440 3236 590D, when none is given). Only its public half is read.",
+        summary: "--key certified: the fingerprint of your key that certifies the packaging key (needed; only its public half is read).",
         ..Input::EMPTY
     };
 
@@ -123,6 +164,24 @@ contract! {
         subcommands: &[Command::InitRepo],
         arg: Some(Arg { value_name: "FILE", ..Arg::long("certifier-key") }),
         summary: "A file holding the certifier's public key (taken from the gpg keyring of GNUPGHOME when none is given).",
+        ..Input::EMPTY
+    };
+
+    CERTIFY_TOOL: String, Command = Input {
+        key: "certify_tool",
+        ty: Type::String,
+        subcommands: &[Command::InitRepo],
+        env: Some(Env::new("CONVEYOR_CERTIFY_TOOL")),
+        arg: Some(Arg { value_name: "FILE", ..Arg::long("certify-tool") }),
+        summary: "--key certified: the script that certifies a key with your offline key, run as `bash FILE certify FPR KEYFILE` and writing the certified key back over KEYFILE (~/signing-tools/kernel-signing.sh when none is given). When it is there, the wait names it; otherwise the wait prints plain gpg lines, for a key held in gpg.",
+        ..Input::EMPTY
+    };
+
+    HOME: String = Input {
+        key: "home",
+        ty: Type::String,
+        env: Some(Env::new("HOME")),
+        summary: "Your home: where the certify tool is looked for when --certify-tool is not given.",
         ..Input::EMPTY
     };
 
@@ -258,6 +317,19 @@ mod tests {
         assert_eq!(Contract::CHECKOUT.get_from(&r).as_deref(), Some("/c"));
         assert_eq!(Contract::PRIVATE.get_from(&r), Some(true));
         assert_eq!(Contract::CERTIFIER.get_from(&r).as_deref(), Some("ABCD"));
+    }
+
+    #[test]
+    fn the_key_is_standalone_unless_certified_is_asked() {
+        let r = resolve(&["init-repo", "grenudi/x"], &[]);
+        assert_eq!(Contract::KEY.get_from(&r), Some(KeyMode::Standalone));
+        let r = resolve(&["init-repo", "grenudi/x", "--key", "certified"], &[]);
+        assert_eq!(Contract::KEY.get_from(&r), Some(KeyMode::Certified));
+        let r = resolve(
+            &["init-repo", "grenudi/x"],
+            &[("CONVEYOR_KEY", "certified")],
+        );
+        assert_eq!(Contract::KEY.get_from(&r), Some(KeyMode::Certified));
     }
 
     #[test]

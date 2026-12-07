@@ -38,7 +38,7 @@ finds one with nothing to take, and needs to know nothing of how it was made.
 no project copies setup steps again. Install it from a release tag:
 
 ```sh
-cargo install --locked --git https://github.com/linux-package-distribution-oco/conveyor --tag v1.4.0 conveyor
+cargo install --locked --git https://github.com/linux-package-distribution-oco/conveyor --tag v1.5.0 conveyor
 ```
 
 In order, each step checked first, the whole plan shown, and refused before anything changes if a check
@@ -53,15 +53,27 @@ conveyor init-repo grenudi/NAME --checkout ~/Projects/grenudi/NAME --offline-cop
 conveyor init-repo grenudi/NAME --checkout ~/Projects/grenudi/NAME --offline-copy ~/keys/NAME-repo.secret.asc now    # do it
 ```
 
-The packaging key is a key of its own (ed25519, two years, no subkey), made in a throwaway gpg home and
-certified by your own key (`--certifier`, the author's primary by default; only its public half is
-read). The command prints the three gpg lines to certify it where your key lives, and waits; it goes on
-only once the certification verifies. The private half goes from gpg straight into the secret
-`REPO_SIGNING_KEY` and to the offline copy (mode 600, never inside the checkout), never printed; the
-certified public half is left at `packaging/repo/NAME-repo.asc`. A stop, an ended input, an error or
-an interrupt (Ctrl-C) before the secret is set drops the key and takes its files away again. The files are left for you to commit
-through a pull request; the closing line gives the fingerprint for the README's install lines.
-`cli/tests/init_repo.rs` proves it end to end with a fake gh and a test key standing for yours.
+The packaging key is a key of its own (ed25519, two years, no subkey), made in a throwaway gpg home.
+`--key` says what its trust rests on, and the plan's first line names it (`key standalone` or
+`key certified`):
+
+- `--key standalone` (the default): a plain key. Its trust is the fingerprint the project publishes
+  in its README and on its page. Nothing waits on a person.
+- `--key certified --certifier FPR`: the key is certified by your own key. Only that key's public half
+  is read (`--certifier-key FILE`, or your gpg keyring). The command waits for the certification. If
+  your certify tool is there (`--certify-tool`, `~/signing-tools/kernel-signing.sh` by default), it prints
+  its one line, `bash TOOL certify FPR KEYFILE`, which writes the certified key back over KEYFILE; with an offline primary, plain gpg cannot certify. Otherwise it prints the
+  three gpg lines, for a key held in gpg. After Enter it goes on only if the certification is on the
+  key and verifies: by your whole fingerprint, not expired, not revoked. If not, it refuses and asks
+  again.
+
+The private half goes from gpg straight into the secret `REPO_SIGNING_KEY` and to the offline copy
+(mode 600, never inside the checkout). It is never printed. The public half is left at
+`packaging/repo/NAME-repo.asc`. A stop, an ended input, an error or an interrupt (Ctrl-C) before the
+secret is set drops the key and takes its files away again. The files are left for you to commit
+through a pull request; the closing line names the key mode and gives the fingerprint for the
+README's install lines. `cli/tests/init_repo.rs` proves both modes end to end, with a fake gh and a
+test key standing for yours.
 
 ### Alpine, for postmarketOS phones
 

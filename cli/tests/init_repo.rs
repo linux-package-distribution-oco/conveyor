@@ -15,6 +15,8 @@ const REPO: &str = "tester/fixture-arch";
 struct World {
     root: PathBuf,
     certifier: String,
+    /// The key-mode arguments every run gets: certified (no certify tool) unless changed.
+    key: Vec<String>,
 }
 
 impl World {
@@ -44,7 +46,36 @@ impl World {
             gpg(&home, &["--armor", "--export", &certifier]),
         )
         .unwrap();
-        World { root, certifier }
+        let key = vec![
+            "--key".into(),
+            "certified".into(),
+            "--certifier".into(),
+            certifier.clone(),
+            "--certifier-key".into(),
+            root.join("certifier.asc").display().to_string(),
+        ];
+        World {
+            root,
+            certifier,
+            key,
+        }
+    }
+
+    /// The same world, its runs asking for a standalone key.
+    fn standalone(mut self) -> World {
+        self.key = vec!["--key".into(), "standalone".into()];
+        self
+    }
+
+    /// The same world with a certify tool where the runs look for it by default (HOME is the
+    /// world's root): an executable file - what it does, the test does at the wait, as the person's
+    /// tool would.
+    fn with_certify_tool(self) -> World {
+        let tool = self.root.join("signing-tools/kernel-signing.sh");
+        fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        fs::write(&tool, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        self
     }
 
     fn checkout(&self) -> PathBuf {
@@ -72,9 +103,7 @@ impl World {
             .arg(self.checkout())
             .arg("--offline-copy")
             .arg(self.offline())
-            .args(["--certifier", &self.certifier])
-            .arg("--certifier-key")
-            .arg(self.root.join("certifier.asc"))
+            .args(&self.key)
             .env(
                 "PATH",
                 format!(
@@ -85,8 +114,11 @@ impl World {
             )
             .env("FAKE_GH", self.root.join("gh.json"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env("HOME", &self.root)
             .env_remove("GNUPGHOME")
-            .env_remove("CONVEYOR_CERTIFIER");
+            .env_remove("CONVEYOR_CERTIFIER")
+            .env_remove("CONVEYOR_KEY")
+            .env_remove("CONVEYOR_CERTIFY_TOOL");
         c
     }
 
@@ -536,4 +568,232 @@ fn a_certifier_file_holding_another_key_is_refused() {
         )),
         "{out}"
     );
+}
+
+#[test]
+fn a_standalone_key_is_made_without_waiting_and_reads_back_done() {
+    let w = World::new("standalone").standalone();
+    ready(&w);
+    let (code, plan) = w.plan();
+    assert_eq!(code, 0, "{plan}");
+    assert!(
+        plan.contains("conveyor init-repo tester/fixture-arch, key standalone"),
+        "{plan}"
+    );
+    assert!(plan.contains("make a standalone packaging key"), "{plan}");
+    // nothing is asked: the run goes through with no input at all
+    let out = w.command(&["now"]).stdin(Stdio::null()).output().unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(!text.contains("Certify it"), "{text}");
+    assert!(
+        text.contains("Every step is done (key standalone)"),
+        "{text}"
+    );
+    let committed = keys_in(&fs::read(w.key_file()).unwrap(), &w.root.join("s1"));
+    assert_eq!(committed.len(), 1);
+    let secret = w.state()["repos"][REPO]["secrets"]["REPO_SIGNING_KEY"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(keys_in(secret.as_bytes(), &w.root.join("s2")), committed);
+    assert_eq!(
+        keys_in(&fs::read(w.offline()).unwrap(), &w.root.join("s3")),
+        committed
+    );
+    let declaration = fs::read_to_string(w.checkout().join("packaging/conveyor.toml")).unwrap();
+    assert!(
+        declaration.contains(&format!("fingerprint = \"{}\"", committed[0])),
+        "{declaration}"
+    );
+    assert_eq!(fs::read_dir(w.root.join("run")).unwrap().count(), 0);
+    let (code, again) = w.plan();
+    assert_eq!(code, 0, "{again}");
+    assert_eq!(again.matches("  done ").count(), 7, "{again}");
+    assert!(
+        again.contains("a standalone run asks no certification"),
+        "{again}"
+    );
+}
+
+#[test]
+fn with_a_certify_tool_the_wait_names_it_and_still_checks_the_certification() {
+    let w = World::new("tool").with_certify_tool();
+    ready(&w);
+    let tool = w
+        .root
+        .join("signing-tools/kernel-signing.sh")
+        .display()
+        .to_string();
+    let (_, plan) = w.plan();
+    assert!(
+        plan.contains(&format!("(with {tool}; the command waits)")),
+        "{plan}"
+    );
+    let mut named = false;
+    let mut refused = false;
+    let (code, out) = w.now(|line| {
+        if line.trim_start().starts_with(&format!("bash {tool} ")) {
+            // the one certify line, in the signing helper's form: bash TOOL certify FPR FILE
+            let file = w.key_file().display().to_string();
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(parts.len(), 5, "{line}");
+            assert_eq!(parts[2], "certify", "{line}");
+            assert_eq!(parts[3].len(), 40, "{line}");
+            assert_eq!(parts[4], file, "{line}");
+            named = true;
+            None
+        } else if line.contains("Then press Enter") {
+            Some(String::new())
+        } else if line.contains("refused:") && line.contains("no certification by") && !refused {
+            refused = true;
+            w.certify();
+            Some(String::new())
+        } else {
+            None
+        }
+    });
+    assert_eq!(code, 0, "{out}");
+    assert!(named, "the wait did not name the certify tool:\n{out}");
+    assert!(
+        refused,
+        "Enter before the certification was not refused:\n{out}"
+    );
+    assert!(
+        !out.contains("gpg --quick-sign-key") && !out.contains("--local-user"),
+        "{out}"
+    );
+    assert!(out.contains("Every step is done (key certified)"), "{out}");
+}
+
+#[test]
+fn a_certifier_without_certified_and_certified_without_a_certifier_are_refused() {
+    let w = World::new("args");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_conveyor"))
+            .args(["init-repo", REPO])
+            .args(args)
+            .env_remove("CONVEYOR_KEY")
+            .env_remove("CONVEYOR_CERTIFIER")
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let (code, err) = run(&["--key", "certified"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("--key certified needs --certifier FPR"),
+        "{err}"
+    );
+    let (code, err) = run(&["--certifier", &w.certifier]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("--certifier (CONVEYOR_CERTIFIER) is for --key certified"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_dry_run_changes_nothing_in_either_mode() {
+    for (name, standalone) in [("dry-standalone", true), ("dry-certified", false)] {
+        let w = World::new(name);
+        let w = if standalone { w.standalone() } else { w };
+        ready(&w);
+        let before = w.state();
+        let (code, plan) = w.plan();
+        assert_eq!(code, 0, "{plan}");
+        let mode = if standalone {
+            "standalone"
+        } else {
+            "certified"
+        };
+        assert!(
+            plan.contains(&format!("key {mode} (a plan: nothing is changed")),
+            "{plan}"
+        );
+        assert_eq!(w.state(), before, "{plan}");
+        assert!(!w.checkout().exists(), "{plan}");
+        assert!(!w.offline().exists());
+        assert_eq!(fs::read_dir(w.root.join("run")).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_certify_tool_named_but_not_there_is_refused() {
+    let w = World::new("notool");
+    ready(&w);
+    let o = w
+        .command(&[])
+        .arg("--certify-tool")
+        .arg(w.root.join("nowhere/certify.sh"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("nowhere/certify.sh is not a file"), "{out}");
+}
+
+#[test]
+fn a_certified_key_stands_in_a_standalone_run_and_a_standalone_key_is_refused_in_a_certified_one() {
+    // a certified run made the key: a standalone run takes it as it is
+    let w = World::new("cross1");
+    ready(&w);
+    let (code, out) = w.now(|line| {
+        if line.contains("Then press Enter") {
+            w.certify();
+            Some(String::new())
+        } else {
+            None
+        }
+    });
+    assert_eq!(code, 0, "{out}");
+    let w = w.standalone();
+    let (code, plan) = w.plan();
+    assert_eq!(code, 0, "{plan}");
+    assert_eq!(plan.matches("  done ").count(), 7, "{plan}");
+
+    // a standalone run made the key: a certified run refuses it and says how to go on
+    let mut w = World::new("cross2");
+    let certified = w.key.clone();
+    w = w.standalone();
+    ready(&w);
+    let out = w.command(&["now"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    w.key = certified;
+    let (code, plan) = w.plan();
+    assert_eq!(code, 1, "{plan}");
+    assert!(plan.contains("carries no certification by"), "{plan}");
+    assert!(
+        plan.contains("then run again - or run with --key standalone"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn every_option_of_a_certified_key_is_refused_with_a_standalone_one() {
+    for args in [
+        &["--certify-tool", "/x"][..],
+        &["--certifier-key", "/x"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_conveyor"))
+            .args(["init-repo", REPO])
+            .args(args)
+            .env_remove("CONVEYOR_KEY")
+            .env_remove("CONVEYOR_CERTIFIER")
+            .env_remove("CONVEYOR_CERTIFY_TOOL")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains("is for --key certified"), "{err}");
+    }
 }

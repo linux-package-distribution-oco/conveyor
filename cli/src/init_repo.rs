@@ -5,6 +5,7 @@
 //! step still to do is done, in order, and checked again - a step that does not read back done stops
 //! the run.
 
+use crate::contract::KeyMode;
 use crate::files::{self, Caller, Declared};
 use crate::gh::{Gh, Pages};
 use crate::gpg::{self, Throwaway};
@@ -25,7 +26,7 @@ pub struct Ask {
     pub description: String,
     pub private: bool,
     pub offline_copy: Option<PathBuf>,
-    pub certifier: String,
+    pub key: Key,
     pub certifier_key: Option<PathBuf>,
     pub gnupghome: Option<PathBuf>,
     pub uid: String,
@@ -40,6 +41,32 @@ impl Ask {
     }
     fn key_file(&self) -> PathBuf {
         self.checkout.join(files::key_path(&self.name))
+    }
+}
+
+/// The packaging key asked for (contract::KeyMode, decided): standalone, or certified by the key
+/// named, with the person's certify tool when it is there.
+pub enum Key {
+    Standalone,
+    Certified {
+        certifier: String,
+        tool: Option<CertifyTool>,
+    },
+}
+
+/// Where the certify tool is: named with --certify-tool (it must be there), or looked for under the
+/// home (used when it is there).
+pub enum CertifyTool {
+    Named(PathBuf),
+    Default(PathBuf),
+}
+
+impl Key {
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Key::Standalone => KeyMode::Standalone.as_str(),
+            Key::Certified { .. } => KeyMode::Certified.as_str(),
+        }
     }
 }
 
@@ -86,6 +113,8 @@ pub struct Checked {
 #[derive(Serialize)]
 pub struct Plan {
     pub repository: String,
+    /// The key mode the run uses: standalone or certified.
+    pub key: &'static str,
     pub now: bool,
     pub steps: Vec<Checked>,
 }
@@ -158,6 +187,7 @@ pub fn check_all(gh: &Gh, ask: &Ask) -> Result<Plan, String> {
     }
     Ok(Plan {
         repository: ask.repo(),
+        key: ask.key.mode(),
         now: ask.now,
         steps,
     })
@@ -173,7 +203,10 @@ fn show(plan: &Plan, ask: &Ask) -> Result<(), String> {
     } else {
         "a plan: nothing is changed; add now to do it"
     };
-    say(&format!("conveyor init-repo {} ({mode})", plan.repository));
+    say(&format!(
+        "conveyor init-repo {}, key {} ({mode})",
+        plan.repository, plan.key
+    ));
     for c in &plan.steps {
         let (state, says) = match &c.state {
             State::Done(s) => ("done", s),
@@ -432,45 +465,97 @@ fn write_declaration(ask: &Ask) -> Result<(), String> {
 
 // --- the packaging key
 
+/// What the key's state is: whether its public half is committed, and whether the secret is set.
 fn check_key(gh: &Gh, ask: &Ask) -> Result<State, String> {
-    let file = ask.key_file();
     let relative = files::key_path(&ask.name);
     let secret = gh.repo(&ask.repo())?.is_some()
         && gh.secret_names(&ask.repo())?.iter().any(|s| s == SECRET);
-    let certifier = &ask.certifier;
-    // the certifier's public half must be at hand, and the certifier usable, before anything is made
-    let home = Throwaway::new(&ask.runtime_dir)?;
-    if let Err(e) = certifier_at_hand(&home, ask) {
-        return Ok(State::Refused(e));
-    }
+    // a certified key's certifier and certify tool must be at hand, and usable, before anything is made
+    let certifying = match &ask.key {
+        Key::Standalone => None,
+        Key::Certified { certifier, tool } => {
+            let home = Throwaway::new(&ask.runtime_dir)?;
+            if let Err(e) = certifier_at_hand(&home, ask, certifier) {
+                return Ok(State::Refused(e));
+            }
+            let tool = match usable_tool(tool.as_ref()) {
+                Ok(t) => t,
+                Err(e) => return Ok(State::Refused(e)),
+            };
+            Some((home, certifier, tool))
+        }
+    };
     let fingerprint = committed_key(ask)?;
-    Ok(match (fingerprint, secret) {
-        (Some(f), true) => {
+    Ok(match (fingerprint, secret, certifying) {
+        (Some(f), true, None) => State::Done(format!(
+            "{relative} is {f}; {SECRET} is set (a standalone run asks no certification: the key's trust is its published fingerprint)"
+        )),
+        (Some(f), true, Some((home, certifier, tool))) => {
+            let file = ask.key_file();
             home.import(&fs::read(&file).map_err(|e| format!("cannot read {relative}: {e}"))?)?;
             if certified(&home, &f, certifier)? {
                 State::Done(format!("{relative} is {f}, certified by {certifier}; {SECRET} is set"))
             } else {
                 State::Refused(format!(
-                    "{relative} is {f} and carries no certification by {certifier} that verifies"
+                    "{relative} is {f} and carries no certification by {certifier} that verifies: certify it ({}) and commit it, then run again - or run with --key standalone",
+                    certify_how(tool)
                 ))
             }
         }
-        (None, false) => match offline_copy_refusal(ask) {
+        (None, false, certifying) => match offline_copy_refusal(ask) {
             Some(why) => State::Refused(why),
             None => State::ToDo(format!(
-                "make a packaging key ({}, ed25519, expires {}) in a throwaway gpg home; you certify it with {certifier} (the command waits); its private half into the secret {SECRET} and to {}, mode 600; its public half to {relative}",
+                "make a {} packaging key ({}, ed25519, expires {}) in a throwaway gpg home; {}; its private half into the secret {SECRET} and to {}, mode 600; its public half to {relative}",
+                ask.key.mode(),
                 ask.uid,
                 ask.expires,
+                match certifying {
+                    None => "no one certifies it: its trust is the fingerprint you publish".to_string(),
+                    Some((_, certifier, tool)) => format!(
+                        "you certify it with {certifier} ({}; the command waits)",
+                        certify_how(tool)
+                    ),
+                },
                 ask.offline_copy.as_deref().map(Path::display).map(|d| d.to_string()).unwrap_or_default()
             )),
         },
-        (Some(f), false) => State::Refused(format!(
+        (Some(f), false, _) => State::Refused(format!(
             "{relative} holds {f} but {SECRET} is not set: its private half is not here; take the file away to make a new key"
         )),
-        (None, true) => State::Refused(format!(
-            "{SECRET} is set but no public half is at {relative}: put the certified public half there, or delete the secret to make a new key"
+        (None, true, _) => State::Refused(format!(
+            "{SECRET} is set but no public half is at {relative}: put the public half there, or delete the secret to make a new key"
         )),
     })
+}
+
+/// The certify tool to name at the wait: one named with --certify-tool must be a file (refused
+/// otherwise; it is run with bash, so it need not be executable); the one looked for under the home
+/// is used when it is there, and gpg when not.
+fn usable_tool(tool: Option<&CertifyTool>) -> Result<Option<&Path>, String> {
+    match tool {
+        Some(CertifyTool::Named(p)) if p.is_file() => Ok(Some(p)),
+        Some(CertifyTool::Named(p)) => Err(format!("--certify-tool {} is not a file", p.display())),
+        Some(CertifyTool::Default(p)) if p.is_file() => Ok(Some(p)),
+        Some(CertifyTool::Default(_)) | None => Ok(None),
+    }
+}
+
+/// How a certified key will be certified: with the person's certify tool when it is there, else with gpg.
+fn certify_how(tool: Option<&Path>) -> String {
+    match tool {
+        Some(t) => format!("with {}", t.display()),
+        None => "with gpg, where your key lives".to_string(),
+    }
+}
+
+/// A path as one shell word: as it is when it holds only plain characters, else in single quotes.
+pub fn shell_word(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./-+:=@%,".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
 }
 
 fn offline_copy_refusal(ask: &Ask) -> Option<String> {
@@ -509,13 +594,13 @@ fn offline_copy_refusal(ask: &Ask) -> Option<String> {
 }
 
 /// The certifier's public half, imported into `home`: it must be the certifier, and usable.
-fn certifier_at_hand(home: &Throwaway, ask: &Ask) -> Result<(), String> {
+fn certifier_at_hand(home: &Throwaway, ask: &Ask, certifier: &str) -> Result<(), String> {
     home.import(&gpg::certifier_public(
-        &ask.certifier,
+        certifier,
         ask.certifier_key.as_deref(),
         ask.gnupghome.as_deref(),
     )?)?;
-    home.usable_certifier(&ask.certifier)
+    home.usable_certifier(certifier)
 }
 
 /// Whether the key carries a live certification by the certifier, matched by its whole fingerprint.
@@ -526,30 +611,37 @@ fn certified(home: &Throwaway, fingerprint: &str, certifier: &str) -> Result<boo
         .any(|k| k.fingerprint == fingerprint && k.certified_by.iter().any(|c| c == certifier)))
 }
 
-/// Make the key, have it certified, and hand its private half on: the offline copy, then the secret.
+/// Make the key, have it certified if it is to be, and hand its private half on: the offline copy,
+/// then the secret.
 fn make_key(gh: &Gh, ask: &Ask, stdin: &mut impl BufRead) -> Result<bool, String> {
     let file = ask.key_file();
     let relative = files::key_path(&ask.name);
     let copy = ask.offline_copy.as_deref().ok_or("no --offline-copy")?;
     let home = Throwaway::new(&ask.runtime_dir)?;
-    certifier_at_hand(&home, ask)?;
+    if let Key::Certified { certifier, .. } = &ask.key {
+        certifier_at_hand(&home, ask, certifier)?;
+    }
     let fingerprint = home.make_key(&ask.uid, &ask.expires)?;
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
     }
-    // held: taken away again unless the key is certified and its private half handed on
+    // held: taken away again unless the key is made whole and its private half handed on
     let public = Held::new(file.clone());
     home.export_public(&fingerprint, &file)?;
     say(&format!(
-        "   made {fingerprint} ({}); its public half is at {relative}",
-        ask.uid
+        "   made {fingerprint} ({}, {}); its public half is at {relative}",
+        ask.uid,
+        ask.key.mode()
     ));
-    if !wait_for_certification(ask, &home, &fingerprint, stdin)? {
-        drop(public);
-        say(&format!(
-            "   {relative} taken away again; the key is dropped with the throwaway home"
-        ));
-        return Ok(false);
+    if let Key::Certified { certifier, tool } = &ask.key {
+        let tool = usable_tool(tool.as_ref())?;
+        if !wait_for_certification(ask, &home, &fingerprint, certifier, tool, stdin)? {
+            drop(public);
+            say(&format!(
+                "   {relative} taken away again; the key is dropped with the throwaway home"
+            ));
+            return Ok(false);
+        }
     }
     let offline = write_offline_copy(&home, &fingerprint, copy)?;
     say(&format!("   offline copy: {}, mode 600", copy.display()));
@@ -560,21 +652,39 @@ fn make_key(gh: &Gh, ask: &Ask, stdin: &mut impl BufRead) -> Result<bool, String
     Ok(true)
 }
 
+/// The lines that certify the key: the person's certify tool when it is there - it holds the offline
+/// key, so plain gpg cannot - else plain gpg, for a key held in gpg.
+fn certify_lines(tool: Option<&Path>, certifier: &str, fingerprint: &str, file: &Path) -> String {
+    let shown = shell_word(&file.display().to_string());
+    match tool {
+        Some(t) => format!(
+            // the signing helper's form (2026-12-07): bash, as the author's login shell is fish
+            "       bash {} certify {fingerprint} {shown}",
+            shell_word(&t.display().to_string())
+        ),
+        None => format!(
+            "       gpg --import {shown}
+       gpg --local-user {certifier} --quick-sign-key {fingerprint}
+       gpg --armor --export {fingerprint} > {shown}"
+        ),
+    }
+}
+
 fn wait_for_certification(
     ask: &Ask,
     home: &Throwaway,
     fingerprint: &str,
+    certifier: &str,
+    tool: Option<&Path>,
     stdin: &mut impl BufRead,
 ) -> Result<bool, String> {
     let file = ask.key_file();
     let shown = file.display();
-    let certifier = &ask.certifier;
     say(&format!(
-        "   Certify it with your key {certifier}, where that key lives (carry the file there and back if that is another machine):
-       gpg --import {shown}
-       gpg --local-user {certifier} --quick-sign-key {fingerprint}
-       gpg --armor --export {fingerprint} > {shown}
-   Then press Enter here (or type stop to drop the key):"
+        "   Certify it with your key {certifier} (carry the file there and back if that is another machine):
+{}
+   Then press Enter here (or type stop to drop the key):",
+        certify_lines(tool, certifier, fingerprint, &file)
     ));
     loop {
         if read_line(stdin)? == "stop" {
@@ -582,7 +692,7 @@ fn wait_for_certification(
         }
         let keys = home.keys_in_file(&file)?;
         if keys.len() != 1 || keys[0].fingerprint != fingerprint {
-            say(&format!("   {shown} must hold the one key {fingerprint}: press Enter to check again, or type stop:"));
+            say(&format!("   refused: {shown} must hold the one key {fingerprint}: press Enter to check again, or type stop:"));
             continue;
         }
         home.import(&fs::read(&file).map_err(|e| format!("cannot read {shown}: {e}"))?)?;
@@ -591,7 +701,7 @@ fn wait_for_certification(
             return Ok(true);
         }
         say(&format!(
-            "   {shown} carries no certification by {certifier} that verifies yet: press Enter to check again, or type stop:"
+            "   refused: {shown} carries no certification by {certifier} that verifies: press Enter to check again, or type stop:"
         ));
     }
 }
@@ -641,8 +751,9 @@ fn set_secret(gh: &Gh, home: &Throwaway, fingerprint: &str, repo: &str) -> Resul
 fn closing(ask: &Ask) -> Result<String, String> {
     let fingerprint = committed_key(ask)?.unwrap_or_default();
     Ok(format!(
-        "Every step is done. In {}, commit and land through a pull request: {}, {}, {}.
+        "Every step is done (key {}). In {}, commit and land through a pull request: {}, {}, {}.
 The repository's key fingerprint, for its README's install lines: {fingerprint}",
+        ask.key.mode(),
         ask.checkout.display(),
         files::DECLARATION,
         files::key_path(&ask.name),
@@ -653,6 +764,19 @@ The repository's key fingerprint, for its README's install lines: {fingerprint}"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_is_one_shell_word() {
+        assert_eq!(
+            shell_word("/home/me/signing-tools/certify-key.sh"),
+            "/home/me/signing-tools/certify-key.sh"
+        );
+        assert_eq!(
+            shell_word("/home/me/my keys/a.asc"),
+            "'/home/me/my keys/a.asc'"
+        );
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+    }
 
     #[test]
     fn a_clone_is_known_by_its_origin_in_every_spelling_github_gives() {

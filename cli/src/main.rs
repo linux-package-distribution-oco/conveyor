@@ -14,12 +14,12 @@ mod held;
 mod init_repo;
 
 use argenv_resolve::{lint, InputResolveExt, LintPolicy, Resolution, Severity};
-use contract::{Command, Contract};
+use contract::{Command, Contract, KeyMode};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const ABOUT: &str = "Set up a package repository that calls the package conveyor: the GitHub repository, Pages built by Actions, Actions allowed to make pull requests, the workflow that calls publish.yml@v1, a packaging key certified by your own key, and the declaration naming it. Each step is checked first; without now nothing is changed.";
+const ABOUT: &str = "Set up a package repository that calls the package conveyor: the GitHub repository, Pages built by Actions, Actions allowed to make pull requests, the workflow that calls publish.yml@v1, a packaging key (standalone, or certified by your own key), and the declaration naming it. Each step is checked first; without now nothing is changed.";
 
 fn main() -> ExitCode {
     let resolved = resolve();
@@ -72,6 +72,56 @@ fn some(s: Option<String>) -> Option<String> {
     s.filter(|s| !s.is_empty())
 }
 
+/// The packaging key asked for: standalone, or certified by the key --certifier names.
+fn key(r: &Resolution) -> Result<init_repo::Key, String> {
+    let certifier = some(Contract::CERTIFIER.get_from(r)).map(|c| gpg::normal_fingerprint(&c));
+    let certify_tool = some(Contract::CERTIFY_TOOL.get_from(r));
+    let certifier_key = some(Contract::CERTIFIER_KEY.get_from(r));
+    match Contract::KEY.get_from(r).unwrap_or(KeyMode::Standalone) {
+        KeyMode::Standalone => {
+            // the options of a certified key say the run meant one: refused, never ignored
+            let given: Vec<&str> = [
+                (certifier.is_some(), "--certifier (CONVEYOR_CERTIFIER)"),
+                (
+                    certify_tool.is_some(),
+                    "--certify-tool (CONVEYOR_CERTIFY_TOOL)",
+                ),
+                (certifier_key.is_some(), "--certifier-key"),
+            ]
+            .into_iter()
+            .filter_map(|(set, name)| set.then_some(name))
+            .collect();
+            if given.is_empty() {
+                Ok(init_repo::Key::Standalone)
+            } else {
+                Err(format!(
+                    "{} is for --key certified; a standalone key is certified by no one",
+                    given.join(", ")
+                ))
+            }
+        }
+        KeyMode::Certified => {
+            let certifier = certifier.ok_or(
+                "--key certified needs --certifier FPR: the fingerprint of your key that certifies it",
+            )?;
+            if !gpg::is_fingerprint(&certifier) {
+                return Err(format!(
+                    "--certifier {certifier} is not a fingerprint (forty hexadecimal digits)"
+                ));
+            }
+            let tool = match certify_tool {
+                Some(t) => Some(init_repo::CertifyTool::Named(PathBuf::from(t))),
+                None => some(Contract::HOME.get_from(r)).map(|h| {
+                    init_repo::CertifyTool::Default(
+                        PathBuf::from(h).join(contract::CERTIFY_TOOL_IN_HOME),
+                    )
+                }),
+            };
+            Ok(init_repo::Key::Certified { certifier, tool })
+        }
+    }
+}
+
 /// What the person asked, decided once; None when it was --help or --version, already answered.
 fn request(r: &Resolution) -> Result<Option<init_repo::Ask>, String> {
     if Contract::VERSION.get_from(r).unwrap_or(false) {
@@ -92,14 +142,7 @@ fn request(r: &Resolution) -> Result<Option<init_repo::Ask>, String> {
         }
         _ => return Err(format!("{repository} is not OWNER/NAME")),
     };
-    let certifier = gpg::normal_fingerprint(
-        &some(Contract::CERTIFIER.get_from(r)).unwrap_or_else(|| contract::AUTHOR_PRIMARY.into()),
-    );
-    if !gpg::is_fingerprint(&certifier) {
-        return Err(format!(
-            "--certifier {certifier} is not a fingerprint (forty hexadecimal digits)"
-        ));
-    }
+    let key = key(r)?;
     let checkout = match some(Contract::CHECKOUT.get_from(r)) {
         Some(d) => PathBuf::from(d),
         None => std::env::current_dir()
@@ -114,7 +157,7 @@ fn request(r: &Resolution) -> Result<Option<init_repo::Ask>, String> {
         }),
         private: Contract::PRIVATE.get_from(r).unwrap_or(false),
         offline_copy: some(Contract::OFFLINE_COPY.get_from(r)).map(PathBuf::from),
-        certifier,
+        key,
         certifier_key: some(Contract::CERTIFIER_KEY.get_from(r)).map(PathBuf::from),
         gnupghome: some(Contract::GNUPGHOME.get_from(r)).map(PathBuf::from),
         uid: some(Contract::UID.get_from(r))

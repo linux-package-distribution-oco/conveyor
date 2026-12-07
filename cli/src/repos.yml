@@ -1,0 +1,57 @@
+name: Package repository
+# Written by `conveyor init-repo` (https://github.com/linux-package-distribution-oco/conveyor).
+
+# A signed pacman repository on GitHub Pages, rebuilt after every release (or by hand), so
+# `pacman -Syu` picks up its updates with the rest of the system. Building, signing, checking and
+# publishing live in the package conveyor; this repository keeps its declaration
+# (packaging/conveyor.toml), its public key and its install test.
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (default is the latest release)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-repository
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: which release?
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: The newest release, or the one asked for
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${INPUT_TAG:-$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release tag: $tag"
+
+  publish:
+    name: the package conveyor
+    needs: tag
+    if: needs.tag.outputs.tag != ''
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: linux-package-distribution-oco/conveyor/.github/workflows/publish.yml@v1
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+    secrets:
+      REPO_SIGNING_KEY: ${{ secrets.REPO_SIGNING_KEY }}

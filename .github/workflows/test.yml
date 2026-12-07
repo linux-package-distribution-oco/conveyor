@@ -2,7 +2,7 @@
 # two fixture packages (tests/alpine/run.sh) - a package whose source sits beside its APKBUILD, a
 # second package that must not replace the first on the pages, and the guard that refuses a deploy
 # which would lose a live package. And the shell checks: sh -n and shellcheck, on the test and on
-# every script the workflow carries.
+# every script the workflow carries. And the conveyor command (cli/): fmt, clippy and its tests.
 name: test
 on:
   push:
@@ -38,3 +38,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: tests/alpine/run.sh
+  cli:
+    # conveyor init-repo: fmt, clippy and its tests - end to end with a fake gh (cli/examples/fake_gh.rs)
+    # and real gpg in throwaway homes, a test key standing for the author's.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v7
+      - name: cargo fmt, clippy, test
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked

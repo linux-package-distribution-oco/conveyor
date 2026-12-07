@@ -32,6 +32,37 @@ A release is said once it can be taken. The project's releaser makes it a draft,
 the conveyor attaches every file and then says the release. Whoever takes the newest release never
 finds one with nothing to take, and needs to know nothing of how it was made.
 
+### A new package repository, in one command
+
+`conveyor init-repo OWNER/NAME` sets up a repository that calls the conveyor (Arch, publish.yml), so
+no project copies setup steps again. Install it from a release tag:
+
+```sh
+cargo install --locked --git https://github.com/linux-package-distribution-oco/conveyor --tag v1.4.0 conveyor
+```
+
+In order, each step checked first, the whole plan shown, and refused before anything changes if a check
+fails: the GitHub repository (created only after you type yes, its first commit a README), its clone,
+GitHub Pages built by Actions, Actions allowed to make pull requests (for an upstream watch),
+`.github/workflows/repos.yml` calling `publish.yml@v1` (unless a workflow already calls it), the
+packaging key, and `packaging/conveyor.toml` naming the key's path and fingerprint (written, or only its
+fingerprint set). Without `now` it changes nothing:
+
+```sh
+conveyor init-repo grenudi/NAME --checkout ~/Projects/grenudi/NAME --offline-copy ~/keys/NAME-repo.secret.asc        # the plan
+conveyor init-repo grenudi/NAME --checkout ~/Projects/grenudi/NAME --offline-copy ~/keys/NAME-repo.secret.asc now    # do it
+```
+
+The packaging key is a key of its own (ed25519, two years, no subkey), made in a throwaway gpg home and
+certified by your own key (`--certifier`, the author's primary by default; only its public half is
+read). The command prints the three gpg lines to certify it where your key lives, and waits; it goes on
+only once the certification verifies. The private half goes from gpg straight into the secret
+`REPO_SIGNING_KEY` and to the offline copy (mode 600, never inside the checkout), never printed; the
+certified public half is left at `packaging/repo/NAME-repo.asc`. A stop, an ended input, an error or
+an interrupt (Ctrl-C) before the secret is set drops the key and takes its files away again. The files are left for you to commit
+through a pull request; the closing line gives the fingerprint for the README's install lines.
+`cli/tests/init_repo.rs` proves it end to end with a fake gh and a test key standing for yours.
+
 ### Alpine, for postmarketOS phones
 
 ```yaml

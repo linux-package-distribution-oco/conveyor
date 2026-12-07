@@ -1,0 +1,13 @@
+# A fixture package for the conveyor's own test of arch-release.yml and arch-repository.yml (no upstream).
+pkgname=fixt-one
+pkgver=1
+pkgrel=1
+pkgdesc="fixture one, written for the conveyor's own test"
+arch=(any)
+url=https://example.invalid/fixt-one
+license=(MIT)
+
+package() {
+  mkdir -p "$pkgdir/usr/share/$pkgname"
+  printf '%s\n' "$pkgver-$pkgrel" > "$pkgdir/usr/share/$pkgname/version"
+}

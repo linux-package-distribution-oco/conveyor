@@ -1,0 +1,21 @@
+# A fixture split package for the conveyor's own test: one PKGBUILD, two packages, as a project with
+# several packages has (no upstream).
+pkgbase=fixt-two
+pkgname=(fixt-two fixt-two-extra)
+pkgver=1
+pkgrel=1
+pkgdesc="fixture two, written for the conveyor's own test"
+arch=(any)
+url=https://example.invalid/fixt-two
+license=(MIT)
+
+package_fixt-two() {
+  mkdir -p "$pkgdir/usr/share/fixt-two"
+  printf '%s\n' "$pkgver-$pkgrel" > "$pkgdir/usr/share/fixt-two/version"
+}
+
+package_fixt-two-extra() {
+  depends=(fixt-two)
+  mkdir -p "$pkgdir/usr/share/fixt-two-extra"
+  printf '%s\n' "$pkgver-$pkgrel" > "$pkgdir/usr/share/fixt-two-extra/version"
+}

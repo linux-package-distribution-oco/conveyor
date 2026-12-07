@@ -38,7 +38,7 @@ finds one with nothing to take, and needs to know nothing of how it was made.
 no project copies setup steps again. Install it from a release tag:
 
 ```sh
-cargo install --locked --git https://github.com/linux-package-distribution-oco/conveyor --tag v1.5.0 conveyor
+cargo install --locked --git https://github.com/linux-package-distribution-oco/conveyor --tag v1.6.0 conveyor
 ```
 
 In order, each step checked first, the whole plan shown, and refused before anything changes if a check
@@ -74,6 +74,55 @@ secret is set drops the key and takes its files away again. The files are left f
 through a pull request; the closing line names the key mode and gives the fingerprint for the
 README's install lines. `cli/tests/init_repo.rs` proves both modes end to end, with a fake gh and a
 test key standing for yours.
+
+### One shared Arch repository for several projects
+
+One person's projects can share one signed pacman repository, as Arch's personal repositories do: one
+section, one key the user trusts once (decision 2026-12-07-one-arch-repository-grenudi; the author's
+is `[grenudi]`, kept in grenudi/arch-repository). Each project builds and tests its own packages and
+attaches them, unsigned, to its release; the shared repository takes them, signs them and serves them.
+A project holds no signing key.
+
+The project, after it cut a release with its PKGBUILD attached (as for `publish.yml`):
+
+```yaml
+  arch-release:       # its packages built, listed with their sha256, attached to the release
+    uses: linux-package-distribution-oco/conveyor/.github/workflows/arch-release.yml@v1
+    with: { tag: ${{ needs.tag.outputs.tag }} }
+    permissions: { contents: write }
+```
+
+The shared repository is made with `conveyor init-repo OWNER/NAME --shared SECTION` (its workflow calls
+`arch-repository.yml@v1` every six hours, on a change and by hand, one run at a time) and lists in its
+declaration what it takes:
+
+```toml
+[repository]
+name = "grenudi"        # the pacman section and its database: apart from every package name
+fingerprint = "..."
+key = "packaging/repo/arch-repository-repo.asc"
+
+[[take]]
+package = "osctrl"
+project = "grenudi/osctrl-arch"
+release = "latest"      # the newest release, or a tag
+```
+
+Each run takes every listed package from its project's release (`arch-packages.sha256` first, then the
+file it names whose `.PKGINFO` is that package), checks its sha256, signs it, builds one database
+`SECTION.db` from them all and deploys - only when every signature verifies and every package live that
+the declaration still takes is in the new site. A package whose release cannot be taken keeps the
+version that is live (its signature checked) and stops no other; the run deploys the rest, then ends
+failed, naming it. A name core or extra has is refused. Then each package is installed in a clean Arch
+container by the README's lines marked `<!-- snippet:repo-pacman -->`, with one retry. A package the
+declaration no longer takes is let go. `tests/arch/run.sh` runs both workflows' steps against two
+fixture projects.
+
+What it does not do: the name check is of each package's own name - a `provides`, `replaces` or
+`conflicts` naming a core package is the project's to answer for. The pages are looked for at
+`https://OWNER.github.io/NAME/` (no custom domain). GitHub pauses a schedule after 60 days without a
+commit in the shared repository: run it by hand then (`gh workflow run repos.yml -R OWNER/NAME`), or
+commit.
 
 ### Alpine, for postmarketOS phones
 

@@ -3,6 +3,9 @@
 # second package that must not replace the first on the pages, and the guard that refuses a deploy
 # which would lose a live package. And the shell checks: sh -n and shellcheck, on the test and on
 # every script the workflow carries. And the conveyor command (cli/): fmt, clippy and its tests.
+# And the shared Arch repository (tests/arch/run.sh): the steps of arch-release.yml and arch-repository.yml,
+# run against two fixture projects - the section named for the repository, a second project beside the
+# first, a broken release that keeps its last good package, a package let go, and what is refused.
 name: test
 on:
   push:
@@ -20,9 +23,10 @@ jobs:
         run: |
           set -eu
           sh -n tests/alpine/run.sh
-          shellcheck -s sh -S warning tests/alpine/run.sh
+          sh -n tests/arch/run.sh
+          shellcheck -s sh -S warning tests/alpine/run.sh tests/arch/run.sh
           mkdir blocks
-          for wf in alpine; do
+          for wf in alpine arch-release arch-repository; do
             f=".github/workflows/$wf.yml"
             n="$(yq '[.jobs[].steps[] | select(.run)] | length' "$f")"
             i=0
@@ -38,6 +42,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: tests/alpine/run.sh
+  arch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: tests/arch/run.sh
   cli:
     # conveyor init-repo: fmt, clippy and its tests - end to end with a fake gh (cli/examples/fake_gh.rs)
     # and real gpg in throwaway homes, a test key standing for the author's.

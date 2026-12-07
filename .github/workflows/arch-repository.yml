@@ -1,0 +1,420 @@
+# The package conveyor, a shared Arch repository: one signed pacman repository - its own section, named
+# in its declaration, apart from every package name - that takes the packages projects built, tested
+# and attached to their releases (arch-release.yml), checks each against its release's sha256 list,
+# signs them with the repository's one key and serves them from its Pages, then installs each in a
+# clean Arch container the way the page says (decision 2026-12-07-one-arch-repository-grenudi). Called,
+# not copied (README.md): the shared repository keeps its declaration - the projects and packages it
+# takes - its public key and its README's install lines.
+#
+# What it holds to (research one-arch-repository-lighthouse): one run at a time (the caller's
+# concurrency, and the deploy's own); a package whose release fails keeps its last good version and
+# stops no other - the run deploys, then ends failed, naming it; nothing is deployed unless every
+# signature verifies and every package live is still there; no package name core or extra has; the
+# key reaches one step, which runs only gpg and repo-add.
+name: arch-repository
+on:
+  workflow_call:
+    inputs:
+      declaration:
+        description: The shared repository's declaration
+        required: false
+        type: string
+        default: packaging/conveyor.toml
+    secrets:
+      REPO_SIGNING_KEY:
+        description: The repository signing key (armoured private key)
+        required: true
+permissions: {}
+jobs:
+  plan:
+    name: read the declaration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.d.outputs.name }}
+      key: ${{ steps.d.outputs.key }}
+      fingerprint: ${{ steps.d.outputs.fingerprint }}
+      title: ${{ steps.d.outputs.title }}
+      takes: ${{ steps.d.outputs.takes }}
+      packages: ${{ steps.d.outputs.packages }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: The declaration, read
+        id: d
+        env:
+          DECLARATION: ${{ inputs.declaration }}
+        run: |
+          set -euo pipefail
+          j="$(yq -p toml -o json '.' "$DECLARATION")"
+          get() { printf '%s' "$j" | jq -r "$1"; }
+          # the section's name is the database's and the pacman.conf section's: Arch's rule for a name
+          name="$(get '.repository.name // empty')"
+          [[ "$name" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "repository.name '$name' is not a repository name" >&2; exit 1; }
+          # pacman.conf's own section, and Arch's repositories: a section of ours never takes their names
+          case "$name" in options|core|extra|multilib|community|testing|staging|*-testing|*-staging)
+            echo "repository.name '$name' is pacman's or Arch's own section" >&2; exit 1 ;; esac
+          fingerprint="$(get '.repository.fingerprint // empty')"
+          [[ "$fingerprint" =~ ^[0-9A-F]{40}$ ]] || { echo "repository.fingerprint '$fingerprint' is not a fingerprint" >&2; exit 1; }
+          key="$(get '.repository.key // empty')"
+          [ -n "$key" ] && [ -f "$key" ] || { echo "the public key '$key' is not in the repository" >&2; exit 1; }
+          # each package taken: its name (Arch's rule), the project that releases it (OWNER/NAME) and which
+          # release ("latest", the newest, or a tag); none twice, and none named as the repository is
+          takes="$(printf '%s' "$j" | jq -c '
+            (.take // []) as $t
+            | if ($t | type) != "array" or ($t | length) == 0 then error("the declaration takes no package: no [[take]]") else . end
+            | [ $t[] | (.release // "latest") as $r
+                | if (.package | type) == "string" and (.package | test("\\A[a-z0-9@_+][a-z0-9@._+-]*\\z"))
+                     and (.project | type) == "string" and (.project | test("\\A[A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*\\z"))
+                     and ($r | type) == "string" and ($r | test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z"))
+                  then { package, project, release: $r }
+                  else error("take \(tojson): needs package (a package name), project (OWNER/NAME) and release (latest or a tag)") end ]
+            | if (map(.package) | unique | length) != length then error("a package is taken twice") else . end')"
+          printf '%s' "$takes" | jq -e --arg n "$name" 'all(.[]; .package != $n)' >/dev/null ||
+            { echo "the repository is named $name, as a package it takes is: its section must be apart from every package" >&2; exit 1; }
+          {
+            echo "name=$name"
+            echo "key=$key"
+            echo "fingerprint=$fingerprint"
+            echo "title=$(printf '%s' "$j" | jq -r --arg n "$name" '.repository.title // ($n + " packages")')"
+            echo "takes=$takes"
+            echo "packages=$(printf '%s' "$takes" | jq -c 'map(.package)')"
+          } >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+  collect:
+    name: take each package from its project's release
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      taken: ${{ steps.said.outputs.taken }}
+      failed: ${{ steps.said.outputs.failed }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: No package named as one of Arch's own
+        env:
+          PACKAGES: ${{ needs.plan.outputs.packages }}
+        run: |
+          set -euo pipefail
+          # pacman takes a name from the first repository listing it: a package of ours named as one in core
+          # or extra would be shadowed, or would shadow it. The names, as Arch serves them today.
+          names="$(printf '%s' "$PACKAGES" | jq -r '.[]')"
+          docker run --rm -e NAMES="$names" archlinux:latest bash -euo pipefail -c '
+            pacman -Sy >/dev/null 2>&1 || { sleep 20; pacman -Sy >/dev/null; }
+            arch="$(pacman -Sl core extra | cut -d" " -f2 | sort -u)"
+            clash=""
+            for n in $NAMES; do if grep -qxF -- "$n" <<<"$arch"; then clash="$clash $n"; fi; done
+            [ -z "$clash" ] || { echo "core or extra already has:$clash" >&2; exit 1; }
+            echo "  ok  no package is named as one in core or extra"'
+      - name: Each package from its project's release, checked
+        env:
+          TAKES: ${{ needs.plan.outputs.takes }}
+        run: |
+          set -euo pipefail
+          releases="${RELEASES_BASE:-https://github.com}"
+          mkdir -p taken/x86_64 work
+          : > taken/taken.txt; : > failed.txt
+          # take PACKAGE AT: the package's one file from the release at AT, its sha256 as the release's list
+          # gives it and its .PKGINFO naming it; on any failure WHY says what, and nothing is taken
+          take() {
+            pkg="$1"; at="$2"; d="work/$pkg"; rm -rf "$d"; mkdir -p "$d"; found=""
+            curl -fsSL --retry 3 -o "$d/list" "$at/arch-packages.sha256" || { why="no arch-packages.sha256 at $at"; return 1; }
+            while read -r sum file; do
+              case "$file" in ""|.*|*[!A-Za-z0-9@._+:-]*) why="the list names '$file', not a package file"; return 1 ;; esac
+              case "$file" in "$pkg"-*.pkg.tar.zst) ;; *) continue ;; esac
+              curl -fsSL --retry 3 -o "$d/$file" "$at/$file" || { why="$file is listed and not attached"; return 1; }
+              printf '%s  %s\n' "$sum" "$d/$file" | sha256sum -c --quiet - >/dev/null 2>&1 || { why="$file does not match its sha256"; return 1; }
+              info="$(tar --zstd -xOf "$d/$file" .PKGINFO)" || { why="$file is not a package"; return 1; }
+              [ "$(printf '%s\n' "$info" | sed -n 's/^pkgname = //p')" = "$pkg" ] || continue
+              case "$(printf '%s\n' "$info" | sed -n 's/^arch = //p')" in x86_64|any) ;; *) continue ;; esac
+              [ -z "$found" ] || { why="the release has two files of $pkg: $found and $file"; return 1; }
+              found="$file"; version="$(printf '%s\n' "$info" | sed -n 's/^pkgver = //p')"
+            done < "$d/list"
+            [ -n "$found" ] || { why="the release has no package $pkg"; return 1; }
+            mv "$d/$found" taken/x86_64/
+          }
+          n="$(printf '%s' "$TAKES" | jq length)"; i=0
+          while [ "$i" -lt "$n" ]; do
+            pkg="$(printf '%s' "$TAKES" | jq -r ".[$i].package")"
+            project="$(printf '%s' "$TAKES" | jq -r ".[$i].project")"
+            release="$(printf '%s' "$TAKES" | jq -r ".[$i].release")"
+            i=$((i + 1))
+            case "$release" in latest) at="$releases/$project/releases/latest/download" ;; *) at="$releases/$project/releases/download/$release" ;; esac
+            why=""
+            if take "$pkg" "$at"; then
+              printf '%s %s %s %s\n' "$pkg" "$version" "$project" "$release" >> taken/taken.txt
+              echo "  took $pkg $version from $project ($release)"
+            else
+              printf '%s\t%s (%s): %s\n' "$pkg" "$project" "$release" "$why" >> failed.txt
+              echo "  FAILED $pkg from $project ($release): $why" >&2
+            fi
+          done
+      - name: A failed package keeps its last good version
+        env:
+          REPO: ${{ needs.plan.outputs.name }}
+          KEY: ${{ needs.plan.outputs.key }}
+          FINGERPRINT: ${{ needs.plan.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          [ -s failed.txt ] || { echo "every package was taken from its release"; exit 0; }
+          # the live repository, as the last run deployed it: its database says each package's file; a file is
+          # kept only if its signature by this repository's key verifies
+          base="${PAGES_BASE:-https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}}"
+          url="$base/x86_64"; q="run=${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}"
+          code="$(curl -sS -o live.db -w '%{http_code}' --retry 3 "$url/$REPO.db?$q")"
+          case "$code" in
+            404) echo "no live repository at $url: a failed package has no earlier version to keep"; exit 0 ;;
+            200) ;;
+            *) echo "the live database answered $code: what is live cannot be kept, so nothing is deployed" >&2; exit 1 ;;
+          esac
+          GNUPGHOME="$(mktemp -d)"; chmod 700 "$GNUPGHOME"; export GNUPGHOME
+          gpg --batch --quiet --import "$KEY" 2>/dev/null
+          verify() { out="$(gpg --batch --status-fd 1 --verify "$1" "$2" 2>/dev/null)" && awk -v f="$FINGERPRINT" '$1 == "[GNUPG:]" && $2 == "VALIDSIG" && ($3 == f || $NF == f) { ok = 1 } END { exit !ok }' <<<"$out";  }
+          curl -fsS --retry 3 -o live.db.sig "$url/$REPO.db.sig?$q"
+          verify live.db.sig live.db || { echo "the live database's signature does not verify: nothing is kept from it" >&2; exit 1; }
+          descs="$(tar -xOf live.db --wildcards '*/desc')" || { echo "the live database is not one" >&2; exit 1; }
+          while IFS="$(printf '\t')" read -r pkg _; do
+            # a database entry is a desc file: %FILENAME% then the file, %NAME% then the name, %VERSION% ...
+            entry="$(awk -v n="$pkg" 'BEGIN { RS = ""; FS = "\n" }
+              $1 == "%FILENAME%" { f = $2 } $1 == "%NAME%" { m = ($2 == n) } $1 == "%VERSION%" && m && !done { print f, $2; done = 1 }' <<<"$descs")"
+            [ -n "$entry" ] || { echo "  $pkg: nothing live to keep" >&2; continue; }
+            file="${entry% *}"; version="${entry#* }"
+            case "$file" in ""|.*|*[!A-Za-z0-9@._+:-]*) echo "FAIL: the live database names '$file', not a package file" >&2; exit 1 ;; esac
+            curl -fsS --retry 3 -o "taken/x86_64/$file" "$url/$file"
+            curl -fsS --retry 3 -o "work/$file.sig" "$url/$file.sig"
+            verify "work/$file.sig" "taken/x86_64/$file" || { echo "FAIL: the live $file does not verify" >&2; exit 1; }
+            printf '%s %s live kept\n' "$pkg" "$version" >> taken/taken.txt
+            echo "  kept $pkg $version, as it is live"
+          done < failed.txt
+      - name: What was taken, said
+        id: said
+        run: |
+          set -euo pipefail
+          cat taken/taken.txt
+          [ -s taken/taken.txt ] || { echo "no package was taken, and none is live: nothing to serve" >&2; cat failed.txt >&2; exit 1; }
+          {
+            echo "taken=$(jq -Rnc '[inputs | split(" ") | { package: .[0], version: .[1] }]' < taken/taken.txt)"
+            echo "failed=$(jq -Rnc '[inputs | split("\t") | { package: .[0], why: .[1] }]' < failed.txt)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch-repository-taken
+          path: taken
+  sign:
+    name: sign the repository
+    needs: [plan, collect]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: arch-repository-taken
+          path: taken
+      - name: Sign (this step has the key, and runs only gpg and repo-add)
+        env:
+          REPO_SIGNING_KEY: ${{ secrets.REPO_SIGNING_KEY }}
+          FINGERPRINT: ${{ needs.plan.outputs.fingerprint }}
+          REPO: ${{ needs.plan.outputs.name }}
+        run: |
+          set -euo pipefail
+          cat > sign.sh <<'SH'
+          set -euo pipefail
+          GNUPGHOME="$(mktemp -d)"; chmod 700 "$GNUPGHOME"; export GNUPGHOME
+          printf '%s\n' "$REPO_SIGNING_KEY" | gpg --batch --quiet --import 2>/dev/null; unset REPO_SIGNING_KEY
+          have="$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')"
+          [ "$have" = "$FINGERPRINT" ] || { echo "the secret key is '$have', not the expected $FINGERPRINT" >&2; exit 1; }
+          out=/w/signed/x86_64; mkdir -p "$out"; cp /w/taken/x86_64/*.pkg.tar.zst "$out/"; cd "$out"
+          for f in *.pkg.tar.zst; do gpg --batch --yes --local-user "$have" --detach-sign --output "$f.sig" "$f"; done
+          # one database, built whole from every package taken: the section's name, never a package's
+          repo-add --sign --key "$have" "$REPO.db.tar.zst" ./*.pkg.tar.zst >/dev/null
+          for kind in db files; do
+            cp --remove-destination "$REPO.$kind.tar.zst" "$REPO.$kind"
+            cp --remove-destination "$REPO.$kind.tar.zst.sig" "$REPO.$kind.sig"
+          done
+          chmod -R a+rX /w/signed
+          SH
+          mkdir -p signed
+          docker run --rm -e REPO_SIGNING_KEY -e FINGERPRINT -e REPO --network none -v "$PWD:/w" -w /w archlinux:latest bash /w/sign.sh
+          cp taken/taken.txt signed/
+          find signed -type f | sort
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch-repository-signed
+          path: signed
+  publish:
+    name: check and publish
+    needs: [plan, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # one deploy at a time to this repository's pages, whoever calls
+    concurrency:
+      group: arch-repository-deploy-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy2.outputs.page_url || steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: arch-repository-signed
+          path: signed
+      - name: The front page, the key, and the repository
+        env:
+          KEY: ${{ needs.plan.outputs.key }}
+          TITLE: ${{ needs.plan.outputs.title }}
+          REPO: ${{ needs.plan.outputs.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p site && cp -r signed/x86_64 site/ && cp "$KEY" site/key.asc && touch site/.nojekyll
+          fp="$(gpg --show-keys --with-colons "$KEY" | awk -F: '/^fpr/{print $10; exit}')"
+          esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
+          title="$(printf '%s' "$TITLE" | esc)"
+          # the README's own install lines, as the verify job runs them
+          code="$(awk '$0 == "<!-- snippet:repo-pacman -->" { want = 1; next } want && /^```/ { if (inblock) exit; inblock = 1; next } inblock { print }' README.md | esc)"
+          [ -n "$code" ] || { echo "the README has no snippet marked repo-pacman" >&2; exit 1; }
+          # the packages the page lists are the ones the signed database holds, each with where it came from
+          rows="$(while read -r pkg version project release _; do
+            case "$project" in
+              live) printf '<li><code>%s</code> %s - kept as it was: its release could not be taken this time</li>\n' "$(printf '%s' "$pkg" | esc)" "$(printf '%s' "$version" | esc)" ;;
+              *) printf '<li><code>%s</code> %s - built and tested by <a href="https://github.com/%s">%s</a> (release: %s)</li>\n' \
+                   "$(printf '%s' "$pkg" | esc)" "$(printf '%s' "$version" | esc)" "$project" "$project" "$(printf '%s' "$release" | esc)" ;;
+            esac
+          done < signed/taken.txt)"
+          cat > site/index.html <<HTML
+          <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>${title}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem}pre{background:#f4f4f4;padding:.8rem;overflow:auto;border-radius:6px}</style></head>
+          <body><h1>${title}</h1><p>A signed pacman repository, section <code>[${REPO}]</code>, kept by <a href="https://github.com/${GITHUB_REPOSITORY}">${GITHUB_REPOSITORY}</a>: pacman updates its packages with the rest of your system.</p>
+          <p>Signing key fingerprint: <code>${fp}</code> (<a href="key.asc">key.asc</a>)</p><h2>Arch, CachyOS, Manjaro, ...</h2><pre>${code}</pre>
+          <h2>Packages</h2><ul>
+          ${rows}
+          </ul>
+          <p>Each package is built and tested by its own project and attached to its release, unsigned; this repository takes it, checks it against the release's sha256 list, signs it and serves it. Delivered by the <a href="https://github.com/linux-package-distribution-oco/conveyor">package conveyor</a>.</p></body></html>
+          HTML
+          find site -type f | sort
+      - name: Nothing is deployed unless every signature verifies
+        env:
+          KEY: ${{ needs.plan.outputs.key }}
+          FINGERPRINT: ${{ needs.plan.outputs.fingerprint }}
+          REPO: ${{ needs.plan.outputs.name }}
+        run: |
+          set -euo pipefail
+          GNUPGHOME="$(mktemp -d)"; chmod 700 "$GNUPGHOME"; export GNUPGHOME
+          gpg --batch --quiet --import "$KEY" 2>/dev/null
+          have="$(gpg --batch --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')"
+          [ "$have" = "$FINGERPRINT" ] || { echo "FAIL: the committed key is $have, expected $FINGERPRINT" >&2; exit 1; }
+          cmp -s site/key.asc "$KEY" || { echo "FAIL: the site does not serve the committed key" >&2; exit 1; }
+          verified() { out="$(gpg --batch --status-fd 1 --verify "$1" "$2" 2>/dev/null)" && awk -v f="$FINGERPRINT" '$1 == "[GNUPG:]" && $2 == "VALIDSIG" && ($3 == f || $NF == f) { ok = 1 } END { exit !ok }' <<<"$out";  }
+          verify() { verified "$1" "$2" || { echo "FAIL: $2 does not verify by $FINGERPRINT" >&2; exit 1; }; }
+          verify "site/x86_64/$REPO.db.sig" "site/x86_64/$REPO.db"
+          verify "site/x86_64/$REPO.files.sig" "site/x86_64/$REPO.files"
+          n=0
+          for p in site/x86_64/*.pkg.tar.zst; do verify "$p.sig" "$p"; n=$((n + 1)); done
+          [ "$n" -gt 0 ] || { echo "FAIL: no package" >&2; exit 1; }
+          echo "  ok  the database and every package ($n) verify by $FINGERPRINT"
+      - name: Nothing already live is lost
+        env:
+          REPO: ${{ needs.plan.outputs.name }}
+          PACKAGES: ${{ needs.plan.outputs.packages }}
+        run: |
+          set -euo pipefail
+          # A deploy replaces the pages whole. Every package live that the declaration still takes must be in
+          # this site's database (a package the declaration no longer takes is let go, and said). This compares
+          # names: a version may move either way by the declaration (a newer release, a pinned tag), so that two
+          # runs never interleave is the caller's concurrency (init-repo --shared writes it) and this job's.
+          base="${PAGES_BASE:-https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}}"
+          code="$(curl -sS -o live.db -w '%{http_code}' --retry 3 "$base/x86_64/$REPO.db?run=${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}")"
+          case "$code" in 404) echo "  ok  nothing is live yet"; exit 0 ;; 200) ;; *) echo "the live database answered $code" >&2; exit 1 ;; esac
+          names() { tar -xOf "$1" --wildcards '*/desc' | awk 'BEGIN { RS = ""; FS = "\n" } $1 == "%NAME%" { print $2 }' | sort -u; }
+          here="$(names "site/x86_64/$REPO.db")"
+          live="$(names live.db)"
+          lost=""; gone=""
+          for n in $live; do
+            if grep -qxF -- "$n" <<<"$here"; then continue; fi
+            if printf '%s' "$PACKAGES" | jq -e --arg n "$n" 'index($n)' >/dev/null; then lost="$lost $n"; else gone="$gone $n"; fi
+          done
+          [ -z "$gone" ] || echo "  let go, as the declaration no longer takes them:$gone"
+          [ -z "$lost" ] || { echo "FAIL: live and taken by the declaration, and not in this site:$lost" >&2; exit 1; }
+          echo "  ok  every package live that the declaration takes is in the site"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          name: github-pages-arch-repository-${{ github.run_attempt }}
+          path: site
+      - name: Deploy
+        id: deploy
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-arch-repository-${{ github.run_attempt }}
+      - name: Wait a minute before the second try
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 60
+      - name: Deploy (second try)
+        id: deploy2
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-arch-repository-${{ github.run_attempt }}
+  verify:
+    name: install ${{ matrix.package }} from the live repository
+    needs: [plan, collect, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.collect.outputs.taken) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {}
+    container: archlinux:latest
+    steps:
+      - name: A user's tools
+        run: pacman -Syu --noconfirm --needed sudo curl && pacman-key --init && pacman-key --populate archlinux
+      - name: The page's own lines, then this package, as a person installs it
+        env:
+          PKG: ${{ matrix.package }}
+          VERSION: ${{ matrix.version }}
+          REPO: ${{ needs.plan.outputs.name }}
+        run: |
+          set -euo pipefail
+          base="${PAGES_BASE:-https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}}"
+          # the pages are live when the database lists this package at the version this run took
+          live() {
+            curl -fsS -o /tmp/index.html "$base/?run=$$" && curl -fsS -o /tmp/live.db "$base/x86_64/$REPO.db?run=$$" &&
+              tar -xOf /tmp/live.db --wildcards '*/desc' | awk -v n="$PKG" -v v="$VERSION" 'BEGIN { RS = ""; FS = "\n" }
+                $1 == "%NAME%" { m = ($2 == n) } $1 == "%VERSION%" && m && $2 == v { f = 1 } END { exit !f }'
+          }
+          for _ in 1 2 3 4 5 6; do live && break; sleep 20; done
+          live || { echo "FAIL: the pages do not serve $PKG $VERSION" >&2; exit 1; }
+          sed -n '/<pre>/,/<\/pre>/p' /tmp/index.html | sed -e 's/.*<pre>//' -e 's/<\/pre>.*//' \
+            -e 's/&quot;/"/g' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' | sed '/^$/d' > /tmp/snippet.sh
+          cat /tmp/snippet.sh
+          bash -euo pipefail /tmp/snippet.sh < <(yes)
+          # the one install check, with one retry: a fetch from the pages fails now and then for a moment
+          pacman -S --noconfirm "$REPO/$PKG" || { echo "  one retry, in 20 s" >&2; sleep 20; pacman -Syy >/dev/null && pacman -S --noconfirm "$REPO/$PKG"; }
+          have="$(pacman -Q "$PKG" | cut -d" " -f2)"
+          [ "$have" = "$VERSION" ] || { echo "FAIL: installed $PKG $have, not $VERSION" >&2; exit 1; }
+          pacman -Sl "$REPO" | grep -qx "$REPO $PKG $VERSION \[installed\]" || { echo "FAIL: $PKG $VERSION is not installed from [$REPO]" >&2; exit 1; }
+          echo "  ok  $PKG $VERSION installs from [$REPO]"
+  taken:
+    name: every package taken from its release
+    needs: [collect, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: A package whose release could not be taken ends the run failed, after the others were served
+        env:
+          FAILED: ${{ needs.collect.outputs.failed }}
+        run: |
+          set -euo pipefail
+          n="$(printf '%s' "$FAILED" | jq length)"
+          [ "$n" -eq 0 ] || { printf '%s' "$FAILED" | jq -r '.[] | "FAILED \(.package): \(.why)"' >&2; exit 1; }
+          echo "  ok  every package was taken from its release"

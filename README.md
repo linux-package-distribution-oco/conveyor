@@ -38,7 +38,7 @@ finds one with nothing to take, and needs to know nothing of how it was made.
 no project copies setup steps again. Install it from a release tag:
 
 ```sh
-cargo install --locked --git https://github.com/linux-package-distribution-oco/conveyor --tag v1.7.0 conveyor
+cargo install --locked --git https://github.com/linux-package-distribution-oco/conveyor --tag v1.8.0 conveyor
 ```
 
 In order, each step checked first, the whole plan shown, and refused before anything changes if a check
@@ -108,6 +108,11 @@ refused unless it is the whole `fingerprint`, locally signed, and its section pu
         key = "https://grenudi.github.io/arch-repository/key.asc"
 ```
 
+Several releases may be built in one workflow run, one call each: each names its artifact after its tag
+(`arch-release-packages-TAG`, a `/` or `:` in the tag made `-`). The PKGBUILD is the only file taken
+from the release: a file it carries (a patch, a unit) is a `source=` URL pinned to the tag, which
+makepkg checks against its sums (decision 2026-12-07-arch-release-fetches-only-the-pkgbuild).
+
 The shared repository is made with `conveyor init-repo OWNER/NAME --shared SECTION` (its workflow calls
 `arch-repository.yml@v1` every six hours, on a change and by hand, one run at a time) and lists in its
 declaration what it takes:
@@ -121,8 +126,12 @@ key = "packaging/repo/arch-repository-repo.asc"
 [[take]]
 package = "osctrl"
 project = "grenudi/osctrl-arch"
-release = "latest"      # the newest release, or a tag
+release = "latest"      # the newest release, a tag, or a tag pattern ("nil-v*")
 ```
+
+A project releasing several packages, each under tags of its own, names a pattern: `release = "nil-v*"`
+takes the newest release (by when it was published; never a draft or a pre-release) whose tag it
+matches, `*` standing for any characters (with at least one character of a tag beside it), among the project's newest 100 releases.
 
 Each run takes every listed package from its project's release (`arch-packages.sha256` first, then the
 file it names whose `.PKGINFO` is that package), checks its sha256, signs it, builds one database

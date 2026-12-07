@@ -64,7 +64,8 @@ PAGES_BASE="http://127.0.0.1:$port/pages"
 up=no
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do curl -s -o /dev/null "http://127.0.0.1:$port/" && { up=yes; break; }; sleep 2; done
 [ "$up" = yes ] || fail "the local web server did not come up"
-export RELEASES_BASE PAGES_BASE GITHUB_REPOSITORY_OWNER=nobody GITHUB_REPOSITORY=nobody/fixtrepo
+API_BASE="http://127.0.0.1:$port/api"; GH_TOKEN="a token the local server ignores"
+export RELEASES_BASE PAGES_BASE API_BASE GH_TOKEN GITHUB_REPOSITORY_OWNER=nobody GITHUB_REPOSITORY=nobody/fixtrepo
 
 # step FILE JOB NAME: the run text of that step, as the workflow says it
 step() {
@@ -263,6 +264,15 @@ mkdir -p "$tmp/dep-blank" && ( export REPOSITORIES='
   [ ! -s "$tmp/dep-blank/repositories.tsv" ] || fail "repositories of blanks alone are not read as none"
 ok "repositories of blanks alone are none"
 
+# each call names its artifact after its tag, so two calls in one run never collide; what an artifact
+# name may not hold becomes -
+mkdir -p "$tmp/artifact" && : > "$tmp/artifact/out"
+( export TAG='nil-v2026.07.23-1' GITHUB_OUTPUT="$tmp/artifact/out"; run_step "$release_yml" build "The artifact, named after the tag" "$tmp/artifact" )
+( export TAG='pkg/v1:"x"' GITHUB_OUTPUT="$tmp/artifact/out"; run_step "$release_yml" build "The artifact, named after the tag" "$tmp/artifact" )
+[ "$(cat "$tmp/artifact/out")" = 'artifact=arch-release-packages-nil-v2026.07.23-1
+artifact=arch-release-packages-pkg-v1--x-' ] || fail "the artifacts are not named after their tags: $(cat "$tmp/artifact/out")"
+ok "the artifact is named after its tag (arch-release-packages-nil-v2026.07.23-1), a / or : made -"
+
 # what the plan step refuses: a declaration that is not one
 refused_plan() {  # WHAT TAKE...: the plan step must refuse that declaration
   what="$1"; shift
@@ -280,6 +290,9 @@ project = "one"'
 refused_plan "a package name that is not one" 'package = "Fixt One"
 project = "a/one"'
 refused_plan "a declaration that takes nothing"
+refused_plan "a release pattern with no character of a tag (*)" 'package = "fixt-one"
+project = "a/one"
+release = "*"'
 checkout "$tmp/neg" "$one"; sed -i 's/^fingerprint = .*/fingerprint = "x"/' "$tmp/neg/packaging/conveyor.toml"
 ( export DECLARATION=packaging/conveyor.toml GITHUB_OUTPUT="$tmp/neg/plan.out"; step_fails "$repository_yml" plan "The declaration, read" "$tmp/neg" ) >/dev/null 2>&1 || fail "the plan step takes a fingerprint that is not one"
 ok "refused: a fingerprint that is not one"
@@ -297,6 +310,41 @@ run_step "$repository_yml" collect "A failed package keeps its last good version
 grep -q '^fixt-three	.*the release has no package fixt-three' "$tmp/r5/failed.txt" || fail "a package the release does not hold is not named as failed: $(cat "$tmp/r5/failed.txt")"
 grep -q '^fixt-one 2-1 a/one latest$' "$tmp/r5/taken/taken.txt" && ! grep -q fixt-three "$tmp/r5/taken/taken.txt" || fail "taken: $(cat "$tmp/r5/taken/taken.txt")"
 ok "a package the release does not hold fails alone; the others are taken"
+
+# a take naming a tag pattern: the newest release (not a draft, not a pre-release) whose tag it matches,
+# as the API lists a/one's releases (served here as GitHub's API serves them: newest first, 100 a page)
+mkdir -p "$tmp/www/api/repos/a/one"
+cat > "$tmp/www/api/repos/a/one/releases" <<'JSON'
+[{"tag_name": "v3", "draft": true, "prerelease": false, "published_at": null},
+ {"tag_name": "v2-rc", "draft": false, "prerelease": true, "published_at": "2026-12-07T03:00:00Z"},
+ {"tag_name": "v2", "draft": false, "prerelease": false, "published_at": "2026-12-07T02:00:00Z"},
+ {"tag_name": "v1", "draft": false, "prerelease": false, "published_at": "2026-12-07T01:00:00Z"},
+ {"tag_name": "w9", "draft": false, "prerelease": false, "published_at": "2026-12-07T04:00:00Z"}]
+JSON
+checkout "$tmp/r8" 'package = "fixt-one"
+project = "a/one"
+release = "v*"' 'package = "fixt-two"
+project = "a/one"
+release = "x*"'
+plan "$tmp/r8"
+run_step "$repository_yml" collect "Each package from its project's release, checked" "$tmp/r8"
+grep -qx 'fixt-one 2-1 a/one v2' "$tmp/r8/taken/taken.txt" || fail "release v* did not take fixt-one 2-1 from v2: $(cat "$tmp/r8/taken/taken.txt")"
+grep -q "^fixt-two	a/one (x\*): no release's tag matches x\*" "$tmp/r8/failed.txt" || fail "a pattern no release matches is not named as failed: $(cat "$tmp/r8/failed.txt")"
+ok "a take of release v* takes the newest release it matches (v2: not the draft v3, not the pre-release v2-rc, not w9); one no release matches fails alone"
+# a . in a pattern is a dot, not any character: v1.* does not match the newer release v1x2; and a project
+# whose releases cannot be listed (no API answer for b/two here) fails that package alone
+printf '%s\n' '[{"tag_name": "v1x2", "draft": false, "prerelease": false, "published_at": "2026-12-07T09:00:00Z"},' \
+  ' {"tag_name": "v1", "draft": false, "prerelease": false, "published_at": "2026-12-07T01:00:00Z"}]' > "$tmp/www/api/repos/a/one/releases"
+checkout "$tmp/r9" 'package = "fixt-one"
+project = "a/one"
+release = "v1.*"' 'package = "fixt-two"
+project = "b/two"
+release = "v*"'
+plan "$tmp/r9"
+run_step "$repository_yml" collect "Each package from its project's release, checked" "$tmp/r9"
+grep -q "^fixt-one	a/one (v1\.\*): no release's tag matches v1\.\*" "$tmp/r9/failed.txt" || fail "v1.* matched v1x2 or v1: $(cat "$tmp/r9/failed.txt" "$tmp/r9/taken/taken.txt")"
+grep -q "^fixt-two	b/two (v\*): its releases could not be listed" "$tmp/r9/failed.txt" || fail "a project whose releases cannot be listed is not named as failed: $(cat "$tmp/r9/failed.txt")"
+ok "a . in a pattern is a dot (v1.* takes neither v1x2 nor v1); a project whose releases cannot be listed fails alone"
 
 checkout "$tmp/neg" "$one"; sed -i 's/^name = "fixtrepo"/name = "core"/' "$tmp/neg/packaging/conveyor.toml"
 ( export DECLARATION=packaging/conveyor.toml GITHUB_OUTPUT="$tmp/neg/plan.out"; step_fails "$repository_yml" plan "The declaration, read" "$tmp/neg" "pacman's or Arch's own section" ) >/dev/null 2>&1 ||

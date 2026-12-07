@@ -1,7 +1,7 @@
 [package]
 name = "conveyor"
 description = "The package conveyor's command: sets up a new package repository that calls the conveyor (init-repo)."
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT OR Apache-2.0"

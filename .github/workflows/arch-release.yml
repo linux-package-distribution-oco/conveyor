@@ -31,6 +31,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      artifact: ${{ steps.artifact.outputs.artifact }}
     steps:
       - name: The repositories the depends come from, read
         env:
@@ -103,9 +105,18 @@ jobs:
           # the list a shared repository reads first: one line per package file, as sha256sum writes it
           cd out && sha256sum -- *.pkg.tar.zst > arch-packages.sha256
           cat arch-packages.sha256
+      - name: The artifact, named after the tag
+        id: artifact
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # each call of a run names its own artifact, so two releases built in one run never collide; a
+          # character an artifact name may not hold (a tag may hold / " < > |) becomes -
+          echo "artifact=arch-release-packages-${TAG//[\/\"<>|:*?\\]/-}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
-          name: arch-release-packages
+          name: ${{ steps.artifact.outputs.artifact }}
           path: out
   attach:
     name: attach them to the release
@@ -117,7 +128,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: arch-release-packages
+          name: ${{ needs.build.outputs.artifact }}
           path: out
       - name: Attached to the release (a file already there is replaced)
         env:

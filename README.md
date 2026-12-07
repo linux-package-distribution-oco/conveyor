@@ -38,7 +38,7 @@ finds one with nothing to take, and needs to know nothing of how it was made.
 no project copies setup steps again. Install it from a release tag:
 
 ```sh
-cargo install --locked --git https://github.com/linux-package-distribution-oco/conveyor --tag v1.6.0 conveyor
+cargo install --locked --git https://github.com/linux-package-distribution-oco/conveyor --tag v1.7.0 conveyor
 ```
 
 In order, each step checked first, the whole plan shown, and refused before anything changes if a check
@@ -90,6 +90,22 @@ The project, after it cut a release with its PKGBUILD attached (as for `publish.
     uses: linux-package-distribution-oco/conveyor/.github/workflows/arch-release.yml@v1
     with: { tag: ${{ needs.tag.outputs.tag }} }
     permissions: { contents: write }
+```
+
+A package whose `depends` come from a shared repository (as rust-ide-one's come from `[grenudi]`) names
+it in `repositories`. Each is added the way its README tells a user: its key fetched from `key`,
+refused unless it is the whole `fingerprint`, locally signed, and its section put after Arch's own with
+`SigLevel = Required`, before `makepkg -s`. A section named as pacman's or Arch's own is refused.
+
+```yaml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+      repositories: |
+        [[repository]]
+        name = "grenudi"
+        server = "https://grenudi.github.io/arch-repository/$arch"
+        fingerprint = "9D20247C632A47A6AEEA6753C388B6405FCCD5BE"
+        key = "https://grenudi.github.io/arch-repository/key.asc"
 ```
 
 The shared repository is made with `conveyor init-repo OWNER/NAME --shared SECTION` (its workflow calls

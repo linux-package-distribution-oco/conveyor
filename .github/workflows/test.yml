@@ -5,7 +5,8 @@
 # every script the workflow carries. And the conveyor command (cli/): fmt, clippy and its tests.
 # And the shared Arch repository (tests/arch/run.sh): the steps of arch-release.yml and arch-repository.yml,
 # run against two fixture projects - the section named for the repository, a second project beside the
-# first, a broken release that keeps its last good package, a package let go, and what is refused.
+# first, a broken release that keeps its last good package, a package let go, a package whose depends only
+# the shared repository serves (built with the repositories input), and what is refused.
 name: test
 on:
   push:

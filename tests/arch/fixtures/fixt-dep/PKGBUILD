@@ -1,0 +1,16 @@
+# A fixture package for the conveyor's own test of arch-release.yml (no upstream): it depends on fixt-one 2,
+# which only the fixture's shared repository [fixtrepo] serves, as rust-ide-one depends on [grenudi]'s.
+pkgname=fixt-dep
+pkgver=1
+pkgrel=1
+pkgdesc="fixture depending on a shared repository's package, written for the conveyor's own test"
+arch=(any)
+url=https://example.invalid/fixt-dep
+license=(MIT)
+depends=('fixt-one>=2')
+
+package() {
+  mkdir -p "$pkgdir/usr/share/$pkgname"
+  # what the build found installed from [fixtrepo]: the depends was there when makepkg ran
+  cp /usr/share/fixt-one/version "$pkgdir/usr/share/$pkgname/built-against"
+}

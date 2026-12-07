@@ -60,16 +60,17 @@ jobs:
           key="$(get '.repository.key // empty')"
           [ -n "$key" ] && [ -f "$key" ] || { echo "the public key '$key' is not in the repository" >&2; exit 1; }
           # each package taken: its name (Arch's rule), the project that releases it (OWNER/NAME) and which
-          # release ("latest", the newest, or a tag); none twice, and none named as the repository is
+          # release ("latest", the newest; a tag; or a tag pattern, such as nil-v*, the newest release whose tag
+          # it matches); none twice, and none named as the repository is
           takes="$(printf '%s' "$j" | jq -c '
             (.take // []) as $t
             | if ($t | type) != "array" or ($t | length) == 0 then error("the declaration takes no package: no [[take]]") else . end
             | [ $t[] | (.release // "latest") as $r
                 | if (.package | type) == "string" and (.package | test("\\A[a-z0-9@_+][a-z0-9@._+-]*\\z"))
                      and (.project | type) == "string" and (.project | test("\\A[A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9._-]*\\z"))
-                     and ($r | type) == "string" and ($r | test("\\A[A-Za-z0-9][A-Za-z0-9._+-]*\\z"))
+                     and ($r | type) == "string" and ($r | test("\\A[A-Za-z0-9*][A-Za-z0-9._+*-]*\\z")) and ($r | test("[A-Za-z0-9]"))
                   then { package, project, release: $r }
-                  else error("take \(tojson): needs package (a package name), project (OWNER/NAME) and release (latest or a tag)") end ]
+                  else error("take \(tojson): needs package (a package name), project (OWNER/NAME) and release (latest, a tag or a tag pattern)") end ]
             | if (map(.package) | unique | length) != length then error("a package is taken twice") else . end')"
           printf '%s' "$takes" | jq -e --arg n "$name" 'all(.[]; .package != $n)' >/dev/null ||
             { echo "the repository is named $name, as a package it takes is: its section must be apart from every package" >&2; exit 1; }
@@ -112,9 +113,11 @@ jobs:
       - name: Each package from its project's release, checked
         env:
           TAKES: ${{ needs.plan.outputs.takes }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           releases="${RELEASES_BASE:-https://github.com}"
+          api="${API_BASE:-https://api.github.com}"
           mkdir -p taken/x86_64 work
           : > taken/taken.txt; : > failed.txt
           # take PACKAGE AT: the package's one file from the release at AT, its sha256 as the release's list
@@ -136,17 +139,34 @@ jobs:
             [ -n "$found" ] || { why="the release has no package $pkg"; return 1; }
             mv "$d/$found" taken/x86_64/
           }
+          # newest PROJECT PATTERN: TAG, the tag of the project's newest release (by when it was said; not a
+          # draft, not a pre-release) whose tag PATTERN matches, * standing for any characters - among its
+          # newest 100 releases, the ones the API gives on its first page
+          newest() {
+            curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              -o work/releases.json "$api/repos/$1/releases?per_page=100" || { why="its releases could not be listed"; return 1; }
+            TAG="$(jq -r --arg p "$2" '
+              ($p | gsub("(?<c>[.+])"; "\\\(.c)") | gsub("\\*"; ".*") | "\\A" + . + "\\z") as $re
+              | [ .[] | select((.draft | not) and (.prerelease | not) and (.tag_name | test($re))) ]
+              | sort_by(.published_at) | last | .tag_name // empty' work/releases.json)" || { why="its releases are not a list"; return 1; }
+            [ -n "$TAG" ] || { why="no release's tag matches $2"; return 1; }
+          }
           n="$(printf '%s' "$TAKES" | jq length)"; i=0
           while [ "$i" -lt "$n" ]; do
             pkg="$(printf '%s' "$TAKES" | jq -r ".[$i].package")"
             project="$(printf '%s' "$TAKES" | jq -r ".[$i].project")"
             release="$(printf '%s' "$TAKES" | jq -r ".[$i].release")"
             i=$((i + 1))
-            case "$release" in latest) at="$releases/$project/releases/latest/download" ;; *) at="$releases/$project/releases/download/$release" ;; esac
-            why=""
-            if take "$pkg" "$at"; then
-              printf '%s %s %s %s\n' "$pkg" "$version" "$project" "$release" >> taken/taken.txt
-              echo "  took $pkg $version from $project ($release)"
+            why=""; TAG="$release"
+            case "$release" in
+              latest) at="$releases/$project/releases/latest/download" ;;
+              *'*'*) if newest "$project" "$release"; then at="$releases/$project/releases/download/$TAG"; else at=""; fi ;;
+              *) at="$releases/$project/releases/download/$release" ;;
+            esac
+            if [ -n "$at" ] && take "$pkg" "$at"; then
+              printf '%s %s %s %s\n' "$pkg" "$version" "$project" "$TAG" >> taken/taken.txt
+              said="$release"; [ "$TAG" = "$release" ] || said="$release: $TAG"
+              echo "  took $pkg $version from $project ($said)"
             else
               printf '%s\t%s (%s): %s\n' "$pkg" "$project" "$release" "$why" >> failed.txt
               echo "  FAILED $pkg from $project ($release): $why" >&2

@@ -1,0 +1,131 @@
+//! `conveyor` - the package conveyor's command. `conveyor init-repo OWNER/NAME [now]` sets up a package
+//! repository that calls the conveyor: the GitHub repository, its Pages and Actions settings, the
+//! workflow and declaration, and its packaging key, certified by the author's own key.
+//!
+//! The invocation surface is declared once, in `contract.rs` (argenv); this file reads it and runs
+//! the command. Exit status: 0 done (or, as a plan, nothing refused); 1 a step refused or stopped;
+//! 2 the invocation is wrong or a step failed.
+
+mod contract;
+mod files;
+mod gh;
+mod gpg;
+mod held;
+mod init_repo;
+
+use argenv_resolve::{lint, InputResolveExt, LintPolicy, Resolution, Severity};
+use contract::{Command, Contract};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const ABOUT: &str = "Set up a package repository that calls the package conveyor: the GitHub repository, Pages built by Actions, Actions allowed to make pull requests, the workflow that calls publish.yml@v1, a packaging key certified by your own key, and the declaration naming it. Each step is checked first; without now nothing is changed.";
+
+fn main() -> ExitCode {
+    let resolved = resolve();
+    let ask = match request(&resolved) {
+        Ok(Some(ask)) => ask,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("conveyor: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = held::on_signals() {
+        eprintln!("conveyor: {e}");
+        return ExitCode::from(2);
+    }
+    match init_repo::run(&ask) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("conveyor: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Resolve argv and the environment; a finding that is an error ends the program with status 2.
+fn resolve() -> Resolution {
+    let records = Contract::records();
+    let resolved = argenv_resolve::parse(&records);
+    let policy = LintPolicy::default();
+    let findings = lint(&records, &resolved);
+    for f in &findings {
+        let label = if policy.severity(f) == Severity::Error {
+            "error"
+        } else {
+            "warning"
+        };
+        eprintln!("conveyor: {label}: {f}");
+    }
+    if findings
+        .iter()
+        .any(|f| policy.severity(f) == Severity::Error)
+    {
+        std::process::exit(2);
+    }
+    resolved
+}
+
+fn some(s: Option<String>) -> Option<String> {
+    s.filter(|s| !s.is_empty())
+}
+
+/// What the person asked, decided once; None when it was --help or --version, already answered.
+fn request(r: &Resolution) -> Result<Option<init_repo::Ask>, String> {
+    if Contract::VERSION.get_from(r).unwrap_or(false) {
+        println!("conveyor {VERSION}");
+        return Ok(None);
+    }
+    if Contract::HELP.get_from(r).unwrap_or(false) || Contract::COMMAND.get_from(r).is_none() {
+        print!("{}", contract::usage(ABOUT));
+        return Ok(None);
+    }
+    let Some(Command::InitRepo) = Contract::COMMAND.get_from(r) else {
+        return Err("unknown command".into());
+    };
+    let repository = some(Contract::REPOSITORY.get_from(r)).ok_or("init-repo needs OWNER/NAME")?;
+    let (owner, name) = match repository.split_once('/') {
+        Some((o, n)) if !o.is_empty() && !n.is_empty() && !n.contains('/') => {
+            (o.to_string(), n.to_string())
+        }
+        _ => return Err(format!("{repository} is not OWNER/NAME")),
+    };
+    let certifier = gpg::normal_fingerprint(
+        &some(Contract::CERTIFIER.get_from(r)).unwrap_or_else(|| contract::AUTHOR_PRIMARY.into()),
+    );
+    if !gpg::is_fingerprint(&certifier) {
+        return Err(format!(
+            "--certifier {certifier} is not a fingerprint (forty hexadecimal digits)"
+        ));
+    }
+    let checkout = match some(Contract::CHECKOUT.get_from(r)) {
+        Some(d) => PathBuf::from(d),
+        None => std::env::current_dir()
+            .map_err(|e| format!("cannot read the current folder: {e}"))?
+            .join(&name),
+    };
+    Ok(Some(init_repo::Ask {
+        now: Contract::NOW.get_from(r).as_deref() == Some("now"),
+        package: some(Contract::PACKAGE.get_from(r)).unwrap_or_else(|| name.clone()),
+        description: some(Contract::DESCRIPTION.get_from(r)).unwrap_or_else(|| {
+            format!("{name}: an Arch Linux package from a signed pacman repository")
+        }),
+        private: Contract::PRIVATE.get_from(r).unwrap_or(false),
+        offline_copy: some(Contract::OFFLINE_COPY.get_from(r)).map(PathBuf::from),
+        certifier,
+        certifier_key: some(Contract::CERTIFIER_KEY.get_from(r)).map(PathBuf::from),
+        gnupghome: some(Contract::GNUPGHOME.get_from(r)).map(PathBuf::from),
+        uid: some(Contract::UID.get_from(r))
+            .unwrap_or_else(|| format!("{owner}/{name} package repository")),
+        expires: some(Contract::EXPIRES.get_from(r)).unwrap_or_else(|| "2y".into()),
+        runtime_dir: some(Contract::RUNTIME_DIR.get_from(r))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir),
+        json: Contract::JSON.get_from(r).unwrap_or(false),
+        checkout,
+        owner,
+        name,
+    }))
+}

@@ -1,0 +1,15 @@
+# How osctrl-arch is delivered: read by the package conveyor
+# (https://github.com/linux-package-distribution-oco/conveyor). The PKGBUILD, the public key and the
+# install test stay here; building, signing, checking and publishing live in the conveyor.
+[package]
+name = "osctrl"
+tag-prefix = "v"
+fingerprint = "FINGERPRINT"
+key = "packaging/repo/osctrl-arch-repo.asc"
+
+[arch]
+pkgbuild = "packaging/arch/PKGBUILD"
+
+[site]
+title = "osctrl-arch packages"
+verify = "packaging/test/repo-snippet.sh"

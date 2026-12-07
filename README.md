@@ -38,7 +38,7 @@ finds one with nothing to take, and needs to know nothing of how it was made.
 no project copies setup steps again. Install it from a release tag:
 
 ```sh
-cargo install --locked --git https://github.com/linux-package-distribution-oco/conveyor --tag v1.8.0 conveyor
+cargo install --locked --git https://github.com/linux-package-distribution-oco/conveyor --tag v1.9.0 conveyor
 ```
 
 In order, each step checked first, the whole plan shown, and refused before anything changes if a check
@@ -112,6 +112,11 @@ Several releases may be built in one workflow run, one call each: each names its
 (`arch-release-packages-TAG`, a `/` or `:` in the tag made `-`). The PKGBUILD is the only file taken
 from the release: a file it carries (a patch, a unit) is a `source=` URL pinned to the tag, which
 makepkg checks against its sums (decision 2026-12-07-arch-release-fetches-only-the-pkgbuild).
+
+Its logic is the conveyor's own command, not workflow shell: the workflow checks out the conveyor at the
+commit it was called at (`job.workflow_sha`), builds `cli/` and runs `conveyor arch repositories` and
+`conveyor arch artifact TAG` (decision 2026-12-07-arch-logic-in-the-command), so a caller pinned at a tag
+runs that tag's logic. `own-commit.yml`, called by the conveyor's tests, proves it on GitHub.
 
 The shared repository is made with `conveyor init-repo OWNER/NAME --shared SECTION` (its workflow calls
 `arch-repository.yml@v1` every six hours, on a change and by hand, one run at a time) and lists in its

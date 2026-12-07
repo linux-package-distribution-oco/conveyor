@@ -27,3 +27,4 @@
 {"id":"g-20261207-062502","at":"2026-12-07T06:25:02Z","by":"mll","kind":"docs","summary":"[grenudi] serves osctrl: arch-repository made, first run and proof pass"}
 {"id":"g-20261207-121844","at":"2026-12-07T12:18:44Z","by":"mll","kind":"feat","summary":"arch-release.yml: input repositories, so a shared repository's depends build (v1.7.0)","advances":"backlog:cv-arch-release-gaps"}
 {"id":"g-20261207-130033","at":"2026-12-07T13:00:33Z","by":"mll","kind":"feat","summary":"arch-release: artifact per tag; a take names a tag pattern; PKGBUILD alone (v1.8.0)","advances":"backlog:cv-arch-release-gaps"}
+{"id":"g-20261207-132314","at":"2026-12-07T13:23:14Z","by":"mll","kind":"feat","summary":"arch-release's logic in the conveyor command, built at its own commit (v1.9.0)","advances":"backlog:cv-arch-logic-in-rust"}

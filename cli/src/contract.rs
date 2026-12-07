@@ -4,6 +4,8 @@
 //! ```text
 //!   conveyor init-repo OWNER/NAME [now] [--checkout DIR] [--package NAME | --shared SECTION] [--description TEXT] [--private]
 //!                      [--offline-copy FILE] [--key standalone|certified] [--certifier FPR] [--certify-tool FILE] [--certifier-key FILE] [--uid TEXT] [--expires WHEN] [--json]
+//!   conveyor arch repositories --into DIR      (REPOSITORIES from the environment)
+//!   conveyor arch artifact TAG
 //!   conveyor --help | --version
 //! ```
 
@@ -13,16 +15,43 @@ use argenv_resolve::*;
 pub enum Command {
     #[serde(rename = "init-repo")]
     InitRepo,
+    #[serde(rename = "arch")]
+    Arch,
 }
 
 impl Command {
-    pub const TOKENS: &'static [&'static str] = &["init-repo"];
+    pub const TOKENS: &'static [&'static str] = &["init-repo", "arch"];
 }
 
 impl FromRaw for Command {
     fn from_raw(s: &str) -> Option<Command> {
         match s.trim() {
             "init-repo" => Some(Command::InitRepo),
+            "arch" => Some(Command::Arch),
+            _ => None,
+        }
+    }
+}
+
+/// A step of an Arch workflow, run by `conveyor arch STEP` (arch.rs).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArchStep {
+    /// arch-release.yml: the repositories a package's depends come from, checked and their keys fetched.
+    Repositories,
+    /// arch-release.yml: the artifact name for a release, from its tag.
+    Artifact,
+}
+
+impl ArchStep {
+    pub const TOKENS: &'static [&'static str] = &["repositories", "artifact"];
+}
+
+impl FromRaw for ArchStep {
+    fn from_raw(s: &str) -> Option<ArchStep> {
+        match s.trim() {
+            "repositories" => Some(ArchStep::Repositories),
+            "artifact" => Some(ArchStep::Artifact),
             _ => None,
         }
     }
@@ -67,7 +96,44 @@ contract! {
         ty: Type::Enum,
         allowed: Command::TOKENS,
         arg: Some(Arg::positional(0)),
-        summary: "What to do: init-repo sets up a package repository that calls the conveyor.",
+        summary: "What to do: init-repo sets up a package repository that calls the conveyor; arch runs a step of an Arch workflow.",
+        ..Input::EMPTY
+    };
+
+    ARCH_STEP: ArchStep, Command = Input {
+        key: "arch_step",
+        ty: Type::Enum,
+        allowed: ArchStep::TOKENS,
+        subcommands: &[Command::Arch],
+        arg: Some(Arg { value_name: "STEP", ..Arg::positional(0) }),
+        summary: "The step of an Arch workflow: repositories (arch-release.yml: the repositories a package's depends come from, checked, their keys fetched into --into) or artifact (arch-release.yml: the artifact name for TAG).",
+        ..Input::EMPTY
+    };
+
+    TAG: String, Command = Input {
+        key: "tag",
+        ty: Type::String,
+        subcommands: &[Command::Arch],
+        arg: Some(Arg { value_name: "TAG", ..Arg::positional(1) }),
+        summary: "arch artifact: the release tag the artifact is named after.",
+        ..Input::EMPTY
+    };
+
+    INTO: String, Command = Input {
+        key: "into",
+        ty: Type::String,
+        subcommands: &[Command::Arch],
+        arg: Some(Arg { value_name: "DIR", ..Arg::long("into") }),
+        summary: "arch repositories: the folder each key, fingerprints and pacman.conf are written into (made if it is not there; left empty when no repository is declared).",
+        ..Input::EMPTY
+    };
+
+    REPOSITORIES: String, Command = Input {
+        key: "repositories",
+        ty: Type::String,
+        subcommands: &[Command::Arch],
+        env: Some(Env::new("REPOSITORIES")),
+        summary: "arch repositories: the pacman repositories a package's depends come from beside Arch's own, as TOML - one [[repository]] each with name, server, fingerprint and key (arch-release.yml's input). Blank or unset: none.",
         ..Input::EMPTY
     };
 
@@ -260,7 +326,9 @@ contract! {
 
 /// The usage `--help` prints, read from the declaration above.
 pub fn usage(about: &str) -> String {
-    let mut out = format!("Usage: conveyor init-repo OWNER/NAME [now] [OPTIONS]\n\n{about}\n");
+    let mut out = format!(
+        "Usage: conveyor init-repo OWNER/NAME [now] [OPTIONS]\n       conveyor arch repositories --into DIR\n       conveyor arch artifact TAG\n\n{about}\n"
+    );
     let mut args = String::new();
     let mut envs = String::new();
     for r in &Contract::records() {
@@ -339,6 +407,27 @@ mod tests {
             &[("CONVEYOR_KEY", "certified")],
         );
         assert_eq!(Contract::KEY.get_from(&r), Some(KeyMode::Certified));
+    }
+
+    #[test]
+    fn arch_reads_its_step_tag_folder_and_repositories() {
+        let r = resolve(
+            &["arch", "repositories", "--into", "/r"],
+            &[("REPOSITORIES", "[[repository]]")],
+        );
+        assert_eq!(Contract::COMMAND.get_from(&r), Some(Command::Arch));
+        assert_eq!(
+            Contract::ARCH_STEP.get_from(&r),
+            Some(ArchStep::Repositories)
+        );
+        assert_eq!(Contract::INTO.get_from(&r).as_deref(), Some("/r"));
+        assert_eq!(
+            Contract::REPOSITORIES.get_from(&r).as_deref(),
+            Some("[[repository]]")
+        );
+        let r = resolve(&["arch", "artifact", "nil-v1"], &[]);
+        assert_eq!(Contract::ARCH_STEP.get_from(&r), Some(ArchStep::Artifact));
+        assert_eq!(Contract::TAG.get_from(&r).as_deref(), Some("nil-v1"));
     }
 
     #[test]

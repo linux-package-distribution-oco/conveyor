@@ -19,7 +19,8 @@
 # Each repository run: the plan step, the collect steps, the signing step, the front page, the signature
 # check, the lost-check, a (local) deploy, and per package the verify job's install in a clean Arch.
 #
-# Needs: docker, yq (mikefarah), jq, curl, gpg, sha256sum, tar with zstd. No key but a throwaway one.
+# Needs: docker, yq (mikefarah), jq, curl, gpg, sha256sum, tar with zstd, cargo (the conveyor's command is built
+# from this tree and put first on PATH, as the workflows build it at their own commit). No key but a throwaway one.
 # ARCH_RELEASE_YML / ARCH_REPOSITORY_YML=path test other copies of the workflows.
 set -eu
 
@@ -30,7 +31,9 @@ FIXTURES="$here/fixtures"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "  ok  $*"; }
-for t in docker yq jq curl gpg sha256sum zstd; do command -v "$t" >/dev/null || fail "$t is needed"; done
+for t in docker yq jq curl gpg sha256sum zstd cargo; do command -v "$t" >/dev/null || fail "$t is needed"; done
+cargo build --locked --release --quiet --manifest-path "$here/../../cli/Cargo.toml" || fail "the conveyor's command does not build"
+PATH="$here/../../cli/target/release:$PATH"; export PATH
 
 tmp="$(mktemp -d)"
 cname="conveyor-arch-test-www-$$"
@@ -244,24 +247,24 @@ built="$(ls "$tmp"/dep-d1/out/fixt-dep-1-1-any.pkg.tar.zst)" || fail "fixt-dep w
 [ "$(tar -xOf "$built" usr/share/fixt-dep/built-against)" = 2-1 ] || fail "fixt-dep was not built against fixt-one 2-1 from [fixtrepo]"
 ok "a depends only [fixtrepo] serves is installed from it, its key trusted by the whole fingerprint, and the package builds"
 other="$(printf '%s' "$FINGERPRINT" | tr '0-9A-F' 'A-F0-9A-F0-9')"
-build_dep d2 "$(printf '%s' "$fixtrepo" | sed "s/$FINGERPRINT/$other/")"
-build_dep_step d2 step_fails "is not $other: [fixtrepo] is not trusted"
-ok "refused: a repository whose key is not the fingerprint given"
 refused_repositories() {  # WHAT TOML [SAYING]: the read step must refuse it
   mkdir -p "$tmp/dep-neg"
   ( export REPOSITORIES="$2"; step_fails "$release_yml" build "The repositories the depends come from, read" "$tmp/dep-neg" "${3:-}" ) > "$tmp/dep-neg.txt" 2>&1 ||
     { cat "$tmp/dep-neg.txt"; fail "the read step did not refuse $1 as it must"; }
   ok "refused: $1"
 }
-refused_repositories "repositories with no [[repository]]" 'name = "fixtrepo"' "no [[repository]]"
+refused_repositories "repositories with no [[repository]]" 'name = "fixtrepo"' "only [[repository]]"
+refused_repositories "a [repository] that is not a [[repository]]" '[repository]
+name = "fixtrepo"' "no [[repository]]"
 refused_repositories "a section named as Arch's own (core)" "$(printf '%s' "$fixtrepo" | sed 's/^name = .*/name = "core"/')" "needs name"
 refused_repositories "a fingerprint that is not whole" "$(printf '%s' "$fixtrepo" | sed "s/$FINGERPRINT/${FINGERPRINT#????????}/")" "needs name"
 refused_repositories "a key that is not a URL" "$(printf '%s' "$fixtrepo" | sed 's|^key = .*|key = "key.asc"|')" "needs name"
 refused_repositories "a section named twice" "$fixtrepo
 $fixtrepo" "named twice"
+refused_repositories "a repository whose key is not the fingerprint given" "$(printf '%s' "$fixtrepo" | sed "s/$FINGERPRINT/$other/")" "[fixtrepo] is not trusted: the key at $PAGES_BASE/key.asc is not $other: it holds $FINGERPRINT"
 mkdir -p "$tmp/dep-blank" && ( export REPOSITORIES='
   '; run_step "$release_yml" build "The repositories the depends come from, read" "$tmp/dep-blank" ) | grep -q "no repository beside Arch's own" &&
-  [ ! -s "$tmp/dep-blank/repositories.tsv" ] || fail "repositories of blanks alone are not read as none"
+  [ ! -s "$tmp/dep-blank/repositories/pacman.conf" ] || fail "repositories of blanks alone are not read as none"
 ok "repositories of blanks alone are none"
 
 # each call names its artifact after its tag, so two calls in one run never collide; what an artifact

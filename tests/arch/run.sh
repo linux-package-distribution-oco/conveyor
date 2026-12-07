@@ -11,6 +11,8 @@
 #   3  b/two's release 2 has a broken fixt-two -> fixt-two keeps 1-1 (live), fixt-two-extra 2-1 and
 #                                               fixt-one 2-1 are served; the run then ends failed, naming it
 #   4  the declaration no longer takes fixt-two-extra -> let go, said; the others kept
+#   then d/dep releases fixt-dep, whose depends (fixt-one >= 2) only [fixtrepo] serves: not found without
+#   the repositories input, built with it, refused when the key is not the fingerprint given
 # And what is refused before anything is built: a repository named as a package it takes, a package
 # taken twice, a take that is not one, and a name core or extra has.
 #
@@ -91,11 +93,13 @@ step_fails() {
 }
 
 # release PROJECT FIXTURE VERSION TAG: the project's release - its PKGBUILD attached, then the
-# arch-release steps: built in a clean Arch, listed with their sha256, attached; it becomes the newest
+# arch-release steps: the repositories its depends come from read (REPOSITORIES, none when unset), built
+# in a clean Arch, listed with their sha256, attached; it becomes the newest
 release() {
   project="$1"; rel="$tmp/www/gh/$1/releases"
   mkdir -p "$rel/download/$4" "$tmp/proj-$4"
   sed "s/^pkgver=.*/pkgver=$3/" "$FIXTURES/$2/PKGBUILD" > "$rel/download/$4/PKGBUILD"
+  ( export REPOSITORIES="${REPOSITORIES:-}"; run_step "$release_yml" build "The repositories the depends come from, read" "$tmp/proj-$4" )
   ( export TAG="$4" REPO="$project"; run_step "$release_yml" build "Build them from the release's own PKGBUILD, in a clean Arch container" "$tmp/proj-$4" )
   run_step "$release_yml" build "The packages, listed with their sha256" "$tmp/proj-$4"
   cp "$tmp/proj-$4"/out/*.pkg.tar.zst "$tmp/proj-$4/out/arch-packages.sha256" "$rel/download/$4/"
@@ -217,6 +221,47 @@ ok "run 3: a broken fixt-two keeps its live 1-1; fixt-one and fixt-two-extra are
 repository "$tmp/r4" "$one" "$latest_two"
 expect_live "fixt-one 2-1,fixt-two 1-1," "run 4"
 ok "run 4: fixt-two-extra, no longer taken, is let go; the others are kept"
+
+# a package whose depends only the shared repository serves (fixt-dep needs fixt-one >= 2, live in [fixtrepo])
+build_dep() {  # TAG TOML: the read step of d/dep's release TAG, with TOML as its repositories, in its own directory
+  mkdir -p "$tmp/www/gh/d/dep/releases/download/$1" "$tmp/dep-$1"
+  cp "$FIXTURES/fixt-dep/PKGBUILD" "$tmp/www/gh/d/dep/releases/download/$1/PKGBUILD"
+  ( export REPOSITORIES="$2"; run_step "$release_yml" build "The repositories the depends come from, read" "$tmp/dep-$1" )
+}
+build_dep_step() { (export TAG="$1" REPO=d/dep; "$2" "$release_yml" build "Build them from the release's own PKGBUILD, in a clean Arch container" "$tmp/dep-$1" ${3:+"$3"}); }
+fixtrepo="[[repository]]
+name = \"fixtrepo\"
+server = \"$PAGES_BASE/\$arch\"
+fingerprint = \"$FINGERPRINT\"
+key = \"$PAGES_BASE/key.asc\""
+build_dep d0 ''
+build_dep_step d0 step_fails "target not found: fixt-one"
+ok "refused: without the shared repository, a depends only it serves is not found"
+build_dep d1 "$fixtrepo"
+build_dep_step d1 run_step
+built="$(ls "$tmp"/dep-d1/out/fixt-dep-1-1-any.pkg.tar.zst)" || fail "fixt-dep was not built"
+[ "$(tar -xOf "$built" usr/share/fixt-dep/built-against)" = 2-1 ] || fail "fixt-dep was not built against fixt-one 2-1 from [fixtrepo]"
+ok "a depends only [fixtrepo] serves is installed from it, its key trusted by the whole fingerprint, and the package builds"
+other="$(printf '%s' "$FINGERPRINT" | tr '0-9A-F' 'A-F0-9A-F0-9')"
+build_dep d2 "$(printf '%s' "$fixtrepo" | sed "s/$FINGERPRINT/$other/")"
+build_dep_step d2 step_fails "is not $other: [fixtrepo] is not trusted"
+ok "refused: a repository whose key is not the fingerprint given"
+refused_repositories() {  # WHAT TOML [SAYING]: the read step must refuse it
+  mkdir -p "$tmp/dep-neg"
+  ( export REPOSITORIES="$2"; step_fails "$release_yml" build "The repositories the depends come from, read" "$tmp/dep-neg" "${3:-}" ) > "$tmp/dep-neg.txt" 2>&1 ||
+    { cat "$tmp/dep-neg.txt"; fail "the read step did not refuse $1 as it must"; }
+  ok "refused: $1"
+}
+refused_repositories "repositories with no [[repository]]" 'name = "fixtrepo"' "no [[repository]]"
+refused_repositories "a section named as Arch's own (core)" "$(printf '%s' "$fixtrepo" | sed 's/^name = .*/name = "core"/')" "needs name"
+refused_repositories "a fingerprint that is not whole" "$(printf '%s' "$fixtrepo" | sed "s/$FINGERPRINT/${FINGERPRINT#????????}/")" "needs name"
+refused_repositories "a key that is not a URL" "$(printf '%s' "$fixtrepo" | sed 's|^key = .*|key = "key.asc"|')" "needs name"
+refused_repositories "a section named twice" "$fixtrepo
+$fixtrepo" "named twice"
+mkdir -p "$tmp/dep-blank" && ( export REPOSITORIES='
+  '; run_step "$release_yml" build "The repositories the depends come from, read" "$tmp/dep-blank" ) | grep -q "no repository beside Arch's own" &&
+  [ ! -s "$tmp/dep-blank/repositories.tsv" ] || fail "repositories of blanks alone are not read as none"
+ok "repositories of blanks alone are none"
 
 # what the plan step refuses: a declaration that is not one
 refused_plan() {  # WHAT TAKE...: the plan step must refuse that declaration

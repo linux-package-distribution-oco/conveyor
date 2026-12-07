@@ -14,6 +14,15 @@ on:
         description: The release tag whose PKGBUILD is built and to which the packages are attached
         required: true
         type: string
+      repositories:
+        description: >-
+          The pacman repositories a depends comes from beside Arch's own, as TOML: one [[repository]]
+          each - name (its pacman.conf section), server (its Server line, $arch kept), fingerprint (its
+          signing key's, the whole 40 hex) and key (the URL of that key's public half). Each is trusted
+          and added after Arch's own, SigLevel = Required, the way its README tells a user.
+        required: false
+        type: string
+        default: ""
 permissions: {}
 jobs:
   build:
@@ -23,6 +32,30 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: The repositories the depends come from, read
+        env:
+          REPOSITORIES: ${{ inputs.repositories }}
+        run: |
+          set -euo pipefail
+          # one line per repository, tab-separated: name, server, fingerprint, key - each checked here, so
+          # the build trusts only a whole fingerprint and adds no section of pacman's or Arch's own
+          : > repositories.tsv
+          [ -n "${REPOSITORIES//[[:space:]]/}" ] || { echo "no repository beside Arch's own"; exit 0; }
+          printf '%s\n' "$REPOSITORIES" > repositories.toml
+          yq -p toml -o json '.' repositories.toml | jq -r '
+            (.repository // []) as $r
+            | if ($r | type) != "array" or ($r | length) == 0 then error("repositories: no [[repository]]") else . end
+            | if ($r | map(.name) | unique | length) != ($r | length) then error("repositories: a section is named twice") else . end
+            | $r[]
+            | if (.name | type) == "string" and (.name | test("\\A[a-z0-9][a-z0-9._-]*\\z"))
+                 and ((.name | IN("options", "core", "extra", "multilib", "community", "testing", "staging")) | not)
+                 and ((.name | test("-(testing|staging)\\z")) | not)
+                 and (.server | type) == "string" and (.server | test("\\Ahttps?://[^\\s]+\\z"))
+                 and (.fingerprint | type) == "string" and (.fingerprint | test("\\A[0-9A-F]{40}\\z"))
+                 and (.key | type) == "string" and (.key | test("\\Ahttps?://[^\\s]+\\z"))
+              then "\(.name)\t\(.server)\t\(.fingerprint)\t\(.key)"
+              else error("repository \(tojson): needs name (a section, none that pacman or Arch has), server (a URL), fingerprint (the whole 40 hex, upper case) and key (a URL)") end' > repositories.tsv
+          cat repositories.tsv
       - name: Build them from the release's own PKGBUILD, in a clean Arch container
         env:
           TAG: ${{ inputs.tag }}
@@ -33,6 +66,21 @@ jobs:
           mkdir -p out
           cat > build.sh <<'SH'
           set -euo pipefail
+          # the repositories the depends come from beside Arch's own, as their README tells a user: the
+          # key fetched, refused unless it is the fingerprint given, trusted, its section added after Arch's
+          if [ -s /repositories.tsv ]; then
+            pacman-key --init >/dev/null
+            pacman-key --populate archlinux >/dev/null
+            while IFS=$'\t' read -r name server fingerprint key; do
+              curl -fsSL --retry 3 -o "/tmp/$name.asc" "$key"
+              gpg --show-keys --with-colons "/tmp/$name.asc" | awk -F: -v f="$fingerprint" '$1 == "pub" { p = 1; next } p && $1 == "fpr" { if ($10 == f) found = 1; p = 0 } END { exit !found }' ||
+                { echo "the key at $key is not $fingerprint: [$name] is not trusted" >&2; exit 1; }
+              pacman-key --add "/tmp/$name.asc" >/dev/null
+              pacman-key --lsign-key "$fingerprint" >/dev/null
+              printf '\n[%s]\nServer = %s\nSigLevel = Required\n' "$name" "$server" >> /etc/pacman.conf
+              echo "[$name] trusted ($fingerprint), at $server"
+            done < /repositories.tsv
+          fi
           pacman -Syu --noconfirm --needed base-devel sudo curl >/dev/null
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
@@ -45,7 +93,8 @@ jobs:
           chmod -R a+rX /out
           SH
           docker run --rm --network host -e URL="$releases/$REPO/releases/download/$TAG/PKGBUILD" \
-            -v "$PWD/build.sh:/build.sh:ro" -v "$PWD/out:/out" archlinux:latest bash /build.sh
+            -v "$PWD/build.sh:/build.sh:ro" -v "$PWD/repositories.tsv:/repositories.tsv:ro" -v "$PWD/out:/out" \
+            archlinux:latest bash /build.sh
           ls -l out
           [ -n "$(find out -name '*.pkg.tar.zst')" ] || { echo "the PKGBUILD made no package" >&2; exit 1; }
       - name: The packages, listed with their sha256

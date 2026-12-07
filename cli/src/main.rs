@@ -6,6 +6,7 @@
 //! the command. Exit status: 0 done (or, as a plan, nothing refused); 1 a step refused or stopped;
 //! 2 the invocation is wrong or a step failed.
 
+mod arch;
 mod contract;
 mod files;
 mod gh;
@@ -14,7 +15,7 @@ mod held;
 mod init_repo;
 
 use argenv_resolve::{lint, InputResolveExt, LintPolicy, Resolution, Severity};
-use contract::{Command, Contract, KeyMode};
+use contract::{ArchStep, Command, Contract, KeyMode};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -23,6 +24,24 @@ const ABOUT: &str = "Set up a package repository that calls the package conveyor
 
 fn main() -> ExitCode {
     let resolved = resolve();
+    if Contract::COMMAND.get_from(&resolved) == Some(Command::Arch)
+        && !Contract::HELP.get_from(&resolved).unwrap_or(false)
+    {
+        let step = match arch_ask(&resolved) {
+            Ok(step) => step,
+            Err(e) => {
+                eprintln!("conveyor: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        return match arch_run(step) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("conveyor: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let ask = match request(&resolved) {
         Ok(Some(ask)) => ask,
         Ok(None) => return ExitCode::SUCCESS,
@@ -41,6 +60,50 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("conveyor: {e}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// One step of an Arch workflow, as `conveyor arch STEP` asked it.
+enum ArchAsk {
+    Repositories {
+        into: PathBuf,
+        text: String,
+        under: PathBuf,
+    },
+    Artifact {
+        tag: String,
+    },
+}
+
+/// What `conveyor arch STEP` asks, decided once; an invocation that is not one is status 2.
+fn arch_ask(r: &Resolution) -> Result<ArchAsk, String> {
+    match Contract::ARCH_STEP.get_from(r) {
+        Some(ArchStep::Repositories) => Ok(ArchAsk::Repositories {
+            into: some(Contract::INTO.get_from(r))
+                .map(PathBuf::from)
+                .ok_or("arch repositories needs --into DIR")?,
+            text: Contract::REPOSITORIES.get_from(r).unwrap_or_default(),
+            under: some(Contract::RUNTIME_DIR.get_from(r))
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir),
+        }),
+        Some(ArchStep::Artifact) => Ok(ArchAsk::Artifact {
+            tag: some(Contract::TAG.get_from(r)).ok_or("arch artifact needs TAG")?,
+        }),
+        None => Err("arch needs a step: repositories or artifact".into()),
+    }
+}
+
+/// `conveyor arch STEP` run (arch.rs); what it refuses is status 1.
+fn arch_run(step: ArchAsk) -> Result<(), String> {
+    match step {
+        ArchAsk::Repositories { into, text, under } => {
+            arch::trust(&arch::read_repositories(&text)?, &into, &under)
+        }
+        ArchAsk::Artifact { tag } => {
+            println!("{}", arch::artifact_name(&tag));
+            Ok(())
         }
     }
 }

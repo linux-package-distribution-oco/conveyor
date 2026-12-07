@@ -1,0 +1,8 @@
+# actionlint (lint.yml) does not know yet the job context's workflow_repository and workflow_sha, which
+# GitHub gives a called workflow since 2026-04 (docs: contexts, job context): the Arch workflows build
+# the conveyor's command at their own commit with them (decision 2026-12-07-arch-logic-in-the-command).
+# Only those two properties are let through; drop this when actionlint knows them.
+paths:
+  .github/workflows/**/*.{yml,yaml}:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined in object type'

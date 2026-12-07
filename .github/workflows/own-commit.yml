@@ -1,0 +1,38 @@
+# The conveyor's check that a called workflow builds the conveyor's command at its own commit, as
+# arch-release.yml does (decision 2026-12-07-arch-logic-in-the-command): the job context's
+# workflow_repository and workflow_sha name this repository and the commit checked out, and the command
+# built from it is the version cli/Cargo.toml says. Called by test.yml, so every change proves it on GitHub.
+name: own-commit
+on:
+  workflow_call: {}
+permissions: {}
+jobs:
+  build:
+    name: the command, at this workflow's own commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .conveyor
+          persist-credentials: false
+      - name: The conveyor's command, at this workflow's own commit
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --quiet --manifest-path .conveyor/cli/Cargo.toml
+          echo "$PWD/.conveyor/cli/target/release" >> "$GITHUB_PATH"
+      - name: It is this workflow's own commit and version
+        env:
+          REPOSITORY: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [ "$REPOSITORY" = linux-package-distribution-oco/conveyor ] || { echo "job.workflow_repository is '$REPOSITORY'" >&2; exit 1; }
+          [ "$(git -C .conveyor rev-parse HEAD)" = "$SHA" ] || { echo "the checkout is not job.workflow_sha $SHA" >&2; exit 1; }
+          want="conveyor $(sed -n 's/^version = "\(.*\)"$/\1/p' .conveyor/cli/Cargo.toml)"
+          [ "$(conveyor --version)" = "$want" ] || { echo "conveyor --version says '$(conveyor --version)', not '$want'" >&2; exit 1; }
+          echo "$want, built at $SHA"

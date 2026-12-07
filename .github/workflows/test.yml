@@ -64,3 +64,9 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+  own-commit:
+    # a called workflow builds the conveyor's command at its own commit (job.workflow_sha), as the Arch
+    # workflows do: proved here on GitHub for every change
+    uses: ./.github/workflows/own-commit.yml
+    permissions:
+      contents: read

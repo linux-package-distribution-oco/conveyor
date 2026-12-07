@@ -21,3 +21,4 @@
 {"id":"g-20261207-005954","at":"2026-12-07T00:59:54Z","by":"mll","kind":"docs","summary":"cv-init-repo released as v1.4.0 and read back; waits on the author's run","advances":"backlog:cv-init-repo","touches":"backlog:cv-init-repo"}
 {"id":"g-20261207-013144","at":"2026-12-07T01:31:44Z","by":"mll","kind":"feat","summary":"init-repo: a standalone or a certified packaging key (--key)","advances":"backlog:cv-init-repo","touches":"decisions:2026-12-07-the-key-is-standalone-or-certified backlog:cv-init-repo session_log:2026-12-07-init-repo-key-mode"}
 {"id":"g-20261207-013339","at":"2026-12-07T01:33:39Z","by":"mll","kind":"docs","summary":"cv-init-repo: v1.5.0 released and read back; waits on the author's osctrl-arch run","advances":"backlog:cv-init-repo","touches":"backlog:cv-init-repo"}
+{"id":"g-20261207-053240","at":"2026-12-07T05:32:40Z","by":"mll","kind":"docs","summary":"Research: one shared signed Arch repository [grenudi], decided; nothing built"}

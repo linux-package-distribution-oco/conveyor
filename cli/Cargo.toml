@@ -4,7 +4,7 @@ description = "The package conveyor's command: sets up a new package repository 
 version = "1.9.0"
 edition = "2021"
 rust-version = "1.82"
-license = "MIT OR Apache-2.0"
+license = "0BSD"
 repository = "https://github.com/linux-package-distribution-oco/conveyor"
 publish = false
 

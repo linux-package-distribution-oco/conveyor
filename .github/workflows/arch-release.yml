@@ -23,12 +23,27 @@ on:
         required: false
         type: string
         default: ""
+      timeout-minutes:
+        description: >-
+          How long the build job may run, in minutes, before GitHub cancels it (a hosted runner allows up to
+          360). A large package such as Zed takes about an hour.
+        required: false
+        type: number
+        default: 30
+      large-build:
+        description: >-
+          true: before the build, the runner's disk is freed of the toolchains the build never uses
+          (dotnet, Android, GHC, CodeQL, docker's images) and 16 GB of swap is added, for a package whose
+          build needs tens of GB of disk and more memory than the runner has.
+        required: false
+        type: boolean
+        default: false
 permissions: {}
 jobs:
   build:
     name: build the Arch packages
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
       contents: read
     outputs:
@@ -54,6 +69,20 @@ jobs:
           set -euo pipefail
           # each checked, its key fetched and refused unless the fingerprint given is a primary key in it
           conveyor arch repositories --into repositories
+      - name: Room for a large build (the runner's disk freed, 16 GB of swap added)
+        if: inputs.large-build
+        run: |
+          set -euo pipefail
+          # the steps rust-ide-one's arch-zed.yml proved for a Zed build; a swap file of its own, since the
+          # hosted image may already swap on /mnt/swapfile
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          sudo fallocate -l 16G /mnt/large-build.swap
+          sudo chmod 600 /mnt/large-build.swap
+          sudo mkswap /mnt/large-build.swap >/dev/null
+          sudo swapon /mnt/large-build.swap
+          free -g | head -3
+          df -h / | tail -1
       - name: Build them from the release's own PKGBUILD, in a clean Arch container
         env:
           TAG: ${{ inputs.tag }}

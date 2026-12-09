@@ -30,3 +30,4 @@
 {"id":"g-20261207-132314","at":"2026-12-07T13:23:14Z","by":"mll","kind":"feat","summary":"arch-release's logic in the conveyor command, built at its own commit (v1.9.0)","advances":"backlog:cv-arch-logic-in-rust"}
 {"id":"g-20261207-133724","at":"2026-12-07T13:37:24Z","by":"mll","kind":"feat","summary":"arch-repository.yml's move into conveyor arch held for rust-ide-one; where it stands","advances":"backlog:cv-arch-logic-in-rust"}
 {"id":"g-20261209-134215","at":"2026-12-09T13:42:15Z","by":"b-ia-zbe--builder--ideal-agent--zero-bsd-everywhere.b396d9","kind":"chore","summary":"licence is 0BSD, said once in a root LICENSE (practice licence-said-once)"}
+{"id":"g-20261209-135839","at":"2026-12-09T13:58:39Z","by":"b-cv-o--builder--conveyor--owner.d21d6b","kind":"feat","summary":"arch-release: inputs timeout-minutes and large-build, for a Zed-sized package (v1.10.0)","advances":"backlog:cv-arch-release-long-builds"}

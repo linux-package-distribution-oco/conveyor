@@ -113,6 +113,18 @@ Several releases may be built in one workflow run, one call each: each names its
 from the release: a file it carries (a patch, a unit) is a `source=` URL pinned to the tag, which
 makepkg checks against its sums (decision 2026-12-07-arch-release-fetches-only-the-pkgbuild).
 
+A large package (Zed's build takes about an hour, tens of GB of disk and more memory than the runner has)
+asks for more time and room: `timeout-minutes` (30 unless given, a hosted runner's limit is 360) and
+`large-build: true`, which frees the runner's disk of toolchains the build never uses and adds 16 GB of
+swap before the build.
+
+```yaml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+      timeout-minutes: 120
+      large-build: true
+```
+
 Its logic is the conveyor's own command, not workflow shell: the workflow checks out the conveyor at the
 commit it was called at (`job.workflow_sha`), builds `cli/` and runs `conveyor arch repositories` and
 `conveyor arch artifact TAG` (decision 2026-12-07-arch-logic-in-the-command), so a caller pinned at a tag

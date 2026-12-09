@@ -29,3 +29,4 @@
 {"id":"g-20261207-130033","at":"2026-12-07T13:00:33Z","by":"mll","kind":"feat","summary":"arch-release: artifact per tag; a take names a tag pattern; PKGBUILD alone (v1.8.0)","advances":"backlog:cv-arch-release-gaps"}
 {"id":"g-20261207-132314","at":"2026-12-07T13:23:14Z","by":"mll","kind":"feat","summary":"arch-release's logic in the conveyor command, built at its own commit (v1.9.0)","advances":"backlog:cv-arch-logic-in-rust"}
 {"id":"g-20261207-133724","at":"2026-12-07T13:37:24Z","by":"mll","kind":"feat","summary":"arch-repository.yml's move into conveyor arch held for rust-ide-one; where it stands","advances":"backlog:cv-arch-logic-in-rust"}
+{"id":"g-20261209-134215","at":"2026-12-09T13:42:15Z","by":"b-ia-zbe--builder--ideal-agent--zero-bsd-everywhere.b396d9","kind":"chore","summary":"licence is 0BSD, said once in a root LICENSE (practice licence-said-once)"}

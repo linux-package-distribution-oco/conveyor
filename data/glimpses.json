@@ -31,3 +31,4 @@
 {"id":"g-20261207-133724","at":"2026-12-07T13:37:24Z","by":"mll","kind":"feat","summary":"arch-repository.yml's move into conveyor arch held for rust-ide-one; where it stands","advances":"backlog:cv-arch-logic-in-rust"}
 {"id":"g-20261209-134215","at":"2026-12-09T13:42:15Z","by":"claude","kind":"chore","summary":"LICENSE"}
 {"id":"g-20261209-140714","at":"2026-12-09T14:07:14Z","by":"claude","kind":"chore","summary":"LICENSE"}
+{"id":"g-20261210-192305","at":"2026-12-10T19:23:05Z","by":"mll","kind":"docs","summary":"Lem served from [grenudi]: grenudi/lem-arch made, taken, read back"}
